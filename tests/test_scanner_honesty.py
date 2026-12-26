@@ -237,6 +237,16 @@ async def test_scan_mode_switch_keeps_exactly_one_watchdog(manager, fast_watchdo
     await manager.stop_scanning()
 
 
+async def test_watchdog_is_off_by_default(manager, fast_watchdog):
+    """Quiet sites are normal, so silence only counts when the user opts in."""
+    wire(manager, powered=True)
+
+    await manager.start_scanning()
+
+    assert manager._advert_watchdog_task is None
+    assert manager._scanning is True
+
+
 async def test_timeout_zero_disables_the_watchdog(manager, fast_watchdog):
     manager._advert_timeout = 0
     wire(manager, powered=True)

@@ -94,10 +94,10 @@ SCAN_REARM_INTERVAL = 60.0
 # indistinguishable from a quiet one — the proxy reports RUNNING, the re-arm loop exits
 # satisfied, and nothing further is logged. So liveness is measured from advertisements
 # arriving, not from the API call returning: if none arrive for this long while we believe
-# we are scanning, tear the scanner down and re-arm it. Generous by default — anywhere with
-# BLE traffic sees a stray advertisement every few seconds, but a genuinely isolated site
-# might not. 0 disables the watchdog.
-ADVERT_SILENCE_TIMEOUT = 300.0
+# we are scanning, tear the scanner down and re-arm it. Off (0) by default: silence only
+# proves something where there is steady BLE traffic, and on a quiet site this would keep
+# restarting a healthy scanner. Opt in with --advert-timeout.
+ADVERT_SILENCE_TIMEOUT = 0.0
 ADVERT_WATCHDOG_INTERVAL = 30.0
 
 # Passive scanning via the BlueZ AdvertisementMonitor1 D-Bus interface needs

@@ -42,7 +42,7 @@ uv run python -m bt_proxy
 | `--port` | `6053` | API server TCP port |
 | `--max-connections` | `3` | Max concurrent BLE GATT connections |
 | `--adapter` | system default | Bluetooth adapter (e.g. `hci0`). Its MAC is the proxy's identity in Home Assistant; set it on hosts with more than one controller |
-| `--advert-timeout` | `300` | Seconds of advertisement silence that count as a dead scanner. `0` disables the watchdog |
+| `--advert-timeout` | `0` (off) | Restart the scanner after this many seconds without any advertisement (see [Scanner liveness](#scanner-liveness)) |
 | `--log-level` | `INFO` | Logging verbosity |
 
 ### Example
@@ -59,14 +59,17 @@ the start and then delivers nothing, or when `bluetoothd` restarts underneath a 
 scanner. Home Assistant then keeps counting the proxy as a Bluetooth source. Two checks
 cover this:
 
-- **Advertisement watchdog.** Each advertisement records a monotonic timestamp. A
-  watchdog checks every 30 s. After `--advert-timeout` seconds (default 300) with no
-  advertisement while the scanner should be running, it tears the scanner down, reports
-  `SCANNER_STATE_FAILED`, and hands over to the existing re-arm loop. Advertisements count
-  even when no client is connected. A deliberate stop (shutdown, or the stop and start
-  inside a scan-mode change) cancels the watchdog, so a mode switch is not mistaken for a
-  dead radio. `--advert-timeout 0` disables it; use that only where no BLE device is
-  expected to advertise within the window.
+- **Advertisement watchdog (optional, off by default).** Turn it on with
+  `--advert-timeout SECONDS`, for example `--advert-timeout 300`. If no advertisement
+  arrives for that long while the scanner should be running, the proxy reports
+  `SCANNER_STATE_FAILED` and restarts the scanner about a minute later. It checks every
+  30 s, and advertisements count even when no client is connected.
+
+  It suits places with steady BLE traffic, where silence means something is wrong. Leave
+  it off, or set a long timeout, where only a few devices are in range: they may go quiet
+  for minutes (many stop advertising while connected), and the watchdog would keep
+  restarting a healthy scanner. With it off, restart the proxy after restarting
+  `bluetoothd`, otherwise it stops receiving advertisements.
 - **Adapter power.** BlueZ accepts a passive-scan request against an unpowered adapter,
   then fails to register the advertisement monitor (`Failed to Add Adv Patterns Monitor
   with status 0x0a`, MGMT_STATUS_NOT_POWERED). That failure never reaches the client, and
