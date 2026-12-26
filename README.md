@@ -41,7 +41,7 @@ uv run python -m bt_proxy
 | `--friendly-name` | `Bluetooth Proxy` | Human-readable name |
 | `--port` | `6053` | API server TCP port |
 | `--max-connections` | `3` | Max concurrent BLE GATT connections |
-| `--adapter` | system default | Bluetooth adapter (e.g. `hci0`) |
+| `--adapter` | system default | Bluetooth adapter (e.g. `hci0`). Its MAC is the proxy's identity in Home Assistant; set it on hosts with more than one controller |
 | `--advert-timeout` | `300` | Seconds of advertisement silence that count as a dead scanner. `0` disables the watchdog |
 | `--log-level` | `INFO` | Logging verbosity |
 
@@ -112,6 +112,22 @@ docker run -d \
 ```
 
 > `--net=host` is required for mDNS discovery. `--privileged` grants access to the Bluetooth adapter — alternatively use `--cap-add=NET_ADMIN --cap-add=NET_RAW` with explicit device mounts.
+
+### Docker Compose
+
+`docker-compose.yml` and `.env.example` in this repository run the image with Docker Compose:
+
+```bash
+cp .env.example .env    # optional, every option has a default
+docker compose up -d
+```
+
+The options of the `.env` are passed to `bt-proxy` as command line options. Unless `BT_PROXY_NAME` and
+`BT_PROXY_FRIENDLY_NAME` are set, the device name is `ble-<mac>` and the friendly name `BT-Proxy - <mac>`, with
+the MAC address of the default network interface of the host. The API listens on port 6054 by default, so the proxy can run on
+the same host as the [Linux Voice Assistant](https://github.com/OHF-Voice/linux-voice-assistant), which uses 6053.
+Unless `BT_PROXY_RFKILL_UNBLOCK` is `false`, the container unblocks a Bluetooth adapter that is soft-blocked by
+rfkill (see below) through `/dev/rfkill` and powers it on before the proxy starts.
 
 ## Running as a Service
 
@@ -285,6 +301,27 @@ sudo systemctl enable --now bt-proxy-watchdog.timer
 > Adjust the `journalctl -u` unit name (and add `-t`/container filters) to match
 > how you run the proxy. Under Docker, point it at the container logs instead,
 > e.g. `docker logs --since 3m bt-proxy 2>&1 | grep -q ...`.
+
+## Connection cleanup and regression tests
+
+A Bluetooth link ending does not necessarily mean that the client's local
+D-Bus connection has been released. The proxy explicitly awaits Bleak's
+`disconnect()` even after `is_connected` becomes false. It also cleans up failed
+or cancelled connection attempts before retrying, and ignores stale callbacks
+from superseded clients so they cannot untrack a new connection.
+
+Run the hardware-independent lifecycle regression tests from the repository root:
+
+```bash
+uv run python -B -m unittest discover -s tests -v
+```
+
+`uv run` uses the project's Python environment; `-B` suppresses bytecode files;
+`-m unittest discover` runs Python's built-in test discovery; `-s tests` selects
+the tests directory; `-v` prints individual test results. No Bluetooth adapter,
+BlueZ daemon, or Home Assistant connection is needed. The tests include 300
+simulated peripheral disconnects, failed retries, cancellation, and stale
+callbacks, checking that client resources are released.
 
 ## Architecture
 

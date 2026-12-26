@@ -171,6 +171,8 @@ class BLEConnection:
         self._on_disconnect = on_disconnect
         self._on_notify = on_notify
         self._notify_handles: set[int] = set()
+        self._cleanup_task: asyncio.Task[None] | None = None
+        self._connecting_client: BleakClient | None = None
 
     @property
     def connected(self) -> bool:
@@ -181,8 +183,24 @@ class BLEConnection:
         return self._mtu_size
 
     def _disconnected_callback(self, client: BleakClient) -> None:
+        if client is not self.client:
+            # A late callback from an earlier connect attempt's client must not
+            # tear down the live one.
+            logger.info("Ignoring stale disconnect callback for %s", self.mac)
+            return
+        if self._cleanup_task is not None:
+            return
         logger.info("Device %s disconnected", self.mac)
         self._notify_handles.clear()
+        # Bleak 3 keeps its D-Bus socket after a peripheral disconnect until
+        # disconnect() is explicitly awaited, even when is_connected is false.
+        # Not while connect() is still running for this client: bleak retries a
+        # mid-connect drop itself, and closing the bus under it breaks that.
+        # connect() cleans up if the attempt fails.
+        if client is not self._connecting_client:
+            self._cleanup_task = asyncio.create_task(
+                self._disconnect_client(client)
+            )
         self._on_disconnect(self.address)
 
     async def connect(self, ble_device: BLEDevice | None = None) -> None:
@@ -191,6 +209,8 @@ class BLEConnection:
         If ble_device is provided (from scanner cache), use it directly.
         Otherwise fall back to MAC string.
         """
+        # Finish the previous attempt's bus cleanup before replacing its client.
+        await self.disconnect()
         logger.info("Connecting to %s", self.mac)
         target: BLEDevice | str = ble_device if ble_device else self.mac
         self.client = BleakClient(
@@ -198,18 +218,26 @@ class BLEConnection:
             disconnected_callback=self._disconnected_callback,
             timeout=CONNECT_TIMEOUT,
         )
-        await self.client.connect()
-        await self._acquire_mtu()
-        # A genuine connection is actually connected once connect() returns.
-        # If BlueZ reports success but the link isn't really up (a phantom
-        # connection — typically when bluetoothd is wedged and holding stale
-        # state), treat it as a failure so the caller backs off instead of
-        # "succeeding" with a dead handle that fails every subsequent GATT op.
-        if not self.client.is_connected:
-            raise BleakError(
-                f"phantom connection to {self.mac}: BlueZ reported success "
-                f"but the device is not connected"
-            )
+        self._connecting_client = self.client
+        try:
+            await self.client.connect()
+            await self._acquire_mtu()
+            # A genuine connection is actually connected once connect() returns.
+            # If BlueZ reports success but the link isn't really up (a phantom
+            # connection — typically when bluetoothd is wedged and holding stale
+            # state), treat it as a failure so the caller backs off instead of
+            # "succeeding" with a dead handle that fails every subsequent GATT op.
+            if not self.client.is_connected:
+                raise BleakError(
+                    f"phantom connection to {self.mac}: BlueZ reported success "
+                    f"but the device is not connected"
+                )
+        except BaseException:
+            # Failed or cancelled attempts can also own a D-Bus connection.
+            await self.disconnect()
+            raise
+        finally:
+            self._connecting_client = None
         logger.info("Connected to %s (MTU=%d)", self.mac, self.mtu_size)
 
     async def _acquire_mtu(self) -> None:
@@ -236,11 +264,22 @@ class BLEConnection:
             self._mtu_size = mtu_size
 
     async def disconnect(self) -> None:
-        """Disconnect from the BLE device."""
+        """Release the client and its D-Bus socket, including after link loss."""
         self._notify_handles.clear()
-        if self.client and self.client.is_connected:
-            logger.info("Disconnecting from %s", self.mac)
-            await self.client.disconnect()
+        client, self.client = self.client, None
+        task, self._cleanup_task = self._cleanup_task, None
+        if task is not None:
+            # The remote-disconnect callback already started this cleanup.
+            await asyncio.shield(task)
+        elif client is not None:
+            await self._disconnect_client(client)
+
+    async def _disconnect_client(self, client: BleakClient) -> None:
+        """Best-effort cleanup; report failures without masking a connect error."""
+        try:
+            await client.disconnect()
+        except Exception:
+            logger.warning("Client cleanup failed for %s", self.mac, exc_info=True)
 
     async def get_services(self) -> list[bytes]:
         """Discover GATT services and return encoded service messages."""
@@ -886,6 +925,17 @@ class BLEManager:
 
     def _handle_disconnect(self, address: int) -> None:
         """Internal disconnect handler."""
+        if address in self._connecting:
+            # A failed attempt fires the disconnect callback mid-retry. Popping the
+            # connection here and telling HA "disconnected" would leave a later
+            # successful attempt untracked, so HA's disconnect finds nothing and
+            # BlueZ holds the link indefinitely. connect_device() reports the real
+            # outcome to HA instead.
+            logger.info(
+                "Disconnect during connect attempt for %s - left to the retry loop",
+                proto.int_to_mac(address),
+            )
+            return
         conn = self._connections.pop(address, None)
         if conn:
             # Schedule BlueZ cleanup in background
@@ -985,6 +1035,9 @@ class BLEManager:
             for attempt in range(1, CONNECT_MAX_RETRIES + 1):
                 try:
                     await conn.connect(ble_device)
+                    # Re-track it, in case anything dropped it from the table
+                    # during the retries.
+                    self._connections[address] = conn
                     # Success clears any backoff and the wedge latch.
                     self._connect_backoff.pop(address, None)
                     self._daemon_wedge_logged = False
@@ -1021,6 +1074,10 @@ class BLEManager:
             # All retries exhausted — record the failure and arm the backoff.
             self._note_connect_failure(address, mac, last_error)
             self._connections.pop(address, None)
+            # Don't leave a half-made link behind in BlueZ (skipped when the
+            # daemon is wedged - bluetoothctl would hang).
+            if last_error is None or not _is_daemon_wedge_error(last_error):
+                await self._bluez_clear_state(mac)
             return False, 0, -1
         finally:
             self._connecting.discard(address)
@@ -1057,6 +1114,10 @@ class BLEManager:
             await conn.disconnect()
             # Also clear BlueZ state to prevent InProgress on next connect
             await self._bluez_clear_state(conn.mac)
+        else:
+            # HA asked for a disconnect we have no record of - make sure BlueZ
+            # isn't still holding the link.
+            await self._bluez_clear_state(proto.int_to_mac(address))
 
     def get_connection(self, address: int) -> BLEConnection | None:
         """Get an active connection by address."""
