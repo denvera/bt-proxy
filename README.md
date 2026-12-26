@@ -42,6 +42,7 @@ uv run python -m bt_proxy
 | `--port` | `6053` | API server TCP port |
 | `--max-connections` | `3` | Max concurrent BLE GATT connections |
 | `--adapter` | system default | Bluetooth adapter (e.g. `hci0`). Its MAC is the proxy's identity in Home Assistant; set it on hosts with more than one controller |
+| `--advert-timeout` | `0` (off) | Restart the scanner after this many seconds without any advertisement (see [Scanner liveness](#scanner-liveness)) |
 | `--log-level` | `INFO` | Logging verbosity |
 
 ### Example
@@ -49,6 +50,33 @@ uv run python -m bt_proxy
 ```bash
 uv run python -m bt_proxy --name living-room-proxy --friendly-name "Living Room BT Proxy" --log-level DEBUG
 ```
+
+### Scanner liveness
+
+A scanner start that BlueZ accepts does not prove the radio is receiving. The proxy can
+report `RUNNING` while it gets no advertisements, for example when a controller accepts
+the start and then delivers nothing, or when `bluetoothd` restarts underneath a running
+scanner. Home Assistant then keeps counting the proxy as a Bluetooth source. Two checks
+cover this:
+
+- **Advertisement watchdog (optional, off by default).** Turn it on with
+  `--advert-timeout SECONDS`, for example `--advert-timeout 300`. If no advertisement
+  arrives for that long while the scanner should be running, the proxy reports
+  `SCANNER_STATE_FAILED` and restarts the scanner about a minute later. It checks every
+  30 s, and advertisements count even when no client is connected.
+
+  It suits places with steady BLE traffic, where silence means something is wrong. Leave
+  it off, or set a long timeout, where only a few devices are in range: they may go quiet
+  for minutes (many stop advertising while connected), and the watchdog would keep
+  restarting a healthy scanner. With it off, restart the proxy after restarting
+  `bluetoothd`, otherwise it stops receiving advertisements.
+- **Adapter power (with `--adapter`).** BlueZ accepts a passive-scan request against an unpowered adapter,
+  then fails to register the advertisement monitor (`Failed to Add Adv Patterns Monitor
+  with status 0x0a`, MGMT_STATUS_NOT_POWERED). That failure never reaches the client, and
+  bleak's `start()` returns normally. So after a successful start the proxy reads the
+  adapter's `Powered` property over D-Bus and reports `SCANNER_STATE_FAILED` instead of
+  `RUNNING` when it is false. The query is best-effort and time-bounded. If it cannot be
+  answered (no dbus-fast, no D-Bus, a timeout), the scanner is treated as working.
 
 ## How It Works
 
@@ -288,13 +316,10 @@ from superseded clients so they cannot untrack a new connection.
 Run the hardware-independent lifecycle regression tests from the repository root:
 
 ```bash
-uv run python -B -m unittest discover -s tests -v
+uv run --extra test pytest
 ```
 
-`uv run` uses the project's Python environment; `-B` suppresses bytecode files;
-`-m unittest discover` runs Python's built-in test discovery; `-s tests` selects
-the tests directory; `-v` prints individual test results. No Bluetooth adapter,
-BlueZ daemon, or Home Assistant connection is needed. The tests include 300
+No Bluetooth adapter, BlueZ daemon, or Home Assistant connection is needed. The tests include 300
 simulated peripheral disconnects, failed retries, cancellation, and stale
 callbacks, checking that client resources are released.
 
@@ -307,4 +332,13 @@ bt_proxy/
 ├── proto.py           # Protobuf encoding/decoding, message IDs, wire protocol
 ├── ble_manager.py     # BLE scanning and GATT connections (bleak)
 └── api_server.py      # ESPHome Native API TCP server
+
+tests/                 # pytest; no radio needed
+```
+
+## Tests
+
+```bash
+pip install -e '.[test]'
+pytest
 ```

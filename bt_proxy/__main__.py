@@ -19,7 +19,7 @@ from zeroconf.asyncio import AsyncServiceInfo, AsyncZeroconf
 
 from . import EMULATED_ESPHOME_VERSION
 from .api_server import APIServer
-from .ble_manager import BLEManager
+from .ble_manager import ADVERT_SILENCE_TIMEOUT, BLEManager
 
 logger = logging.getLogger(__name__)
 
@@ -224,6 +224,7 @@ async def async_main(args: argparse.Namespace) -> None:
     ble_manager = BLEManager(
         max_connections=args.max_connections,
         adapter=args.adapter,
+        advert_timeout=args.advert_timeout,
     )
 
     server = APIServer(
@@ -269,6 +270,16 @@ async def async_main(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="ESPHome-compatible Bluetooth Proxy for Raspberry Pi"
+    )
+    parser.add_argument(
+        "--advert-timeout",
+        type=float,
+        default=ADVERT_SILENCE_TIMEOUT,
+        help=(
+            "Restart the scanner after this many seconds without any "
+            "advertisement, even though it reports running (e.g. 300). Leave it "
+            "off where long silences are normal. Default: 0 (off)."
+        ),
     )
     parser.add_argument(
         "--name",
