@@ -681,7 +681,11 @@ class BLEManager:
         """
         if MessageBus is None:
             return None
-        adapter = self._adapter or "hci0"
+        adapter = self._adapter
+        if adapter is None:
+            # bleak picks the first powered adapter itself, and raises if there
+            # is none, so there is nothing to check (and it need not be hci0).
+            return None
         bus = None
         try:
             bus = await asyncio.wait_for(

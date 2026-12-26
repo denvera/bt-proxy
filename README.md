@@ -70,7 +70,7 @@ cover this:
   for minutes (many stop advertising while connected), and the watchdog would keep
   restarting a healthy scanner. With it off, restart the proxy after restarting
   `bluetoothd`, otherwise it stops receiving advertisements.
-- **Adapter power.** BlueZ accepts a passive-scan request against an unpowered adapter,
+- **Adapter power (with `--adapter`).** BlueZ accepts a passive-scan request against an unpowered adapter,
   then fails to register the advertisement monitor (`Failed to Add Adv Patterns Monitor
   with status 0x0a`, MGMT_STATUS_NOT_POWERED). That failure never reaches the client, and
   bleak's `start()` returns normally. So after a successful start the proxy reads the

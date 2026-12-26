@@ -131,6 +131,23 @@ async def test_failed_start_re_arms_so_recovery_is_picked_up(
     assert rearmed, "gave up permanently instead of re-arming"
 
 
+async def test_power_is_not_checked_without_a_named_adapter(
+    manager, monkeypatch
+):
+    """bleak scans on the first powered adapter, which need not be hci0."""
+
+    asked = []
+
+    class RecordingBus:
+        def __init__(self, *a, **kw):
+            asked.append(True)
+
+    monkeypatch.setattr(ble_manager, "MessageBus", RecordingBus)
+
+    assert await manager._adapter_powered() is None
+    assert not asked
+
+
 async def test_power_query_cannot_hang_the_start(manager, monkeypatch):
     """A wedged bluetoothd is exactly when this D-Bus call hangs.
 
@@ -139,6 +156,7 @@ async def test_power_query_cannot_hang_the_start(manager, monkeypatch):
     scanner forever.
     """
     monkeypatch.setattr(ble_manager, "ADAPTER_POWER_QUERY_TIMEOUT", 0.05)
+    manager._adapter = "hci0"
 
     class HangingBus:
         def __init__(self, *a, **kw):
