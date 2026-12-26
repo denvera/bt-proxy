@@ -316,13 +316,10 @@ from superseded clients so they cannot untrack a new connection.
 Run the hardware-independent lifecycle regression tests from the repository root:
 
 ```bash
-uv run python -B -m unittest discover -s tests -v
+uv run --extra test pytest
 ```
 
-`uv run` uses the project's Python environment; `-B` suppresses bytecode files;
-`-m unittest discover` runs Python's built-in test discovery; `-s tests` selects
-the tests directory; `-v` prints individual test results. No Bluetooth adapter,
-BlueZ daemon, or Home Assistant connection is needed. The tests include 300
+No Bluetooth adapter, BlueZ daemon, or Home Assistant connection is needed. The tests include 300
 simulated peripheral disconnects, failed retries, cancellation, and stale
 callbacks, checking that client resources are released.
 
