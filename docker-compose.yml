@@ -10,11 +10,12 @@ services:
     network_mode: "host"
     # Access to the Bluetooth adapter, as documented by the project. The BlueZ of the host is reached over D-Bus.
     privileged: true
-    env_file: ${ENV_FILE:-.env}
+    env_file:
+      - path: ${ENV_FILE:-.env}
+        required: false
     volumes:
-      # Time and zone
+      # Time zone
       - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
       # BlueZ of the host
       - /var/run/dbus:/var/run/dbus
     # The proxy has no environment variables, only command line options, so the entrypoint passes the values of the
