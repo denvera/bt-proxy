@@ -30,6 +30,12 @@ class FakeClient:
             raise asyncio.CancelledError()
         if plan == "stale":
             self.made[-2].callback(self.made[-2])
+        if plan == "drop_then_ok":
+            # Bleak reports a mid-connect drop, then retries on its own.
+            self.callback(self)
+            await asyncio.sleep(0)
+            if not self.bus_open:
+                raise AttributeError("'NoneType' object has no attribute 'call'")
         self.is_connected = True
 
     async def disconnect(self):
@@ -126,6 +132,17 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(FakeClient.made[1].bus_open)
         await manager.disconnect_device(1)
         self.assertTrue(all(not c.bus_open for c in FakeClient.made))
+
+    async def test_drop_during_connect_leaves_bleaks_own_retry_alone(self):
+        FakeClient.plans = ["drop_then_ok"]
+        manager = await self.manager()
+        ok, _, _ = await manager.connect_device(1)
+        self.assertTrue(ok)
+        self.assertEqual(len(FakeClient.made), 1)
+        self.assertTrue(FakeClient.made[0].bus_open)
+        self.assertEqual(self.disconnections, [])
+        await manager.disconnect_device(1)
+        self.assertFalse(FakeClient.made[0].bus_open)
 
     async def test_exhausted_retries_release_all_clients(self):
         FakeClient.plans = ["fail"] * 3

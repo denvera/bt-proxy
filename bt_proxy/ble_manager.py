@@ -146,6 +146,7 @@ class BLEConnection:
         self._on_notify = on_notify
         self._notify_handles: set[int] = set()
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._connecting_client: BleakClient | None = None
 
     @property
     def connected(self) -> bool:
@@ -167,7 +168,13 @@ class BLEConnection:
         self._notify_handles.clear()
         # Bleak 3 keeps its D-Bus socket after a peripheral disconnect until
         # disconnect() is explicitly awaited, even when is_connected is false.
-        self._cleanup_task = asyncio.create_task(self._disconnect_client(client))
+        # Not while connect() is still running for this client: bleak retries a
+        # mid-connect drop itself, and closing the bus under it breaks that.
+        # connect() cleans up if the attempt fails.
+        if client is not self._connecting_client:
+            self._cleanup_task = asyncio.create_task(
+                self._disconnect_client(client)
+            )
         self._on_disconnect(self.address)
 
     async def connect(self, ble_device: BLEDevice | None = None) -> None:
@@ -185,6 +192,7 @@ class BLEConnection:
             disconnected_callback=self._disconnected_callback,
             timeout=CONNECT_TIMEOUT,
         )
+        self._connecting_client = self.client
         try:
             await self.client.connect()
             await self._acquire_mtu()
@@ -202,6 +210,8 @@ class BLEConnection:
             # Failed or cancelled attempts can also own a D-Bus connection.
             await self.disconnect()
             raise
+        finally:
+            self._connecting_client = None
         logger.info("Connected to %s (MTU=%d)", self.mac, self.mtu_size)
 
     async def _acquire_mtu(self) -> None:
