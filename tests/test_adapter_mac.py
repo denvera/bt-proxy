@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -76,6 +77,15 @@ class WaitForBtMacTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await proxy.wait_for_bt_mac("hci1"), "00:00:5E:00:53:C7")
         self.assertEqual(sleep.await_count, 2)
         default.assert_not_called()
+
+    async def test_named_adapter_retries_when_bluetoothd_never_replies(self):
+        async def no_reply(adapter):
+            await asyncio.Event().wait()
+
+        with patch.object(proxy, "get_adapter_mac", no_reply), \
+                patch.object(proxy, "BT_MAC_QUERY_TIMEOUT", 0.01):
+            mac = await asyncio.wait_for(proxy.read_bt_mac("hci1"), timeout=1)
+        self.assertEqual(mac, proxy.UNKNOWN_MAC)
 
     async def test_without_adapter_uses_default_controller(self):
         with patch.object(proxy, "get_bt_mac", return_value="00:00:5E:00:53:B6"), \

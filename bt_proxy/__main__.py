@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 UNKNOWN_MAC = "00:00:00:00:00:00"
 BT_MAC_RETRY_INTERVAL = 5.0
+BT_MAC_QUERY_TIMEOUT = 5.0
 
 
 def resolve_bind(bind: str) -> str:
@@ -149,7 +150,13 @@ async def get_adapter_mac(adapter: str) -> str:
 async def read_bt_mac(adapter: str | None = None) -> str:
     """MAC that identifies this proxy: the named adapter's, else the default's."""
     if adapter:
-        return await get_adapter_mac(adapter)
+        try:
+            return await asyncio.wait_for(
+                get_adapter_mac(adapter), timeout=BT_MAC_QUERY_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            # A wedged bluetoothd never replies; let the caller warn and retry.
+            return UNKNOWN_MAC
     return get_bt_mac()
 
 
