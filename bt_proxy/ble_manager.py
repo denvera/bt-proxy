@@ -1314,6 +1314,13 @@ def _build_raw_adv_data(adv_data: AdvertisementData) -> bytes:
     """
     result = bytearray()
 
+    def add(ad_type: int, payload: bytes) -> None:
+        # The length is one byte and counts the type too. Extended advertisements can
+        # carry more than that; leave such a field out rather than lose the whole
+        # advertisement to an exception in the scanner callback.
+        if len(payload) < 0xFF:
+            result.extend(bytes([len(payload) + 1, ad_type]) + payload)
+
     # Flags (AD type 0x01)
     # Most BLE devices advertise flags, but bleak doesn't always expose them.
     # We include a generic flags byte.
@@ -1353,17 +1360,13 @@ def _build_raw_adv_data(adv_data: AdvertisementData) -> bytes:
                 ad_data_bytes = uuid_bytes + (
                     data if isinstance(data, bytes) else bytes(data)
                 )
-                result.extend(
-                    bytes([len(ad_data_bytes) + 1, 0x16]) + ad_data_bytes
-                )
+                add(0x16, ad_data_bytes)
             elif len(uuid_clean) == 32:
                 uuid_bytes = bytes.fromhex(uuid_clean)[::-1]
                 ad_data_bytes = uuid_bytes + (
                     data if isinstance(data, bytes) else bytes(data)
                 )
-                result.extend(
-                    bytes([len(ad_data_bytes) + 1, 0x21]) + ad_data_bytes
-                )
+                add(0x21, ad_data_bytes)
 
     # Manufacturer data (AD type 0xFF)
     if adv_data.manufacturer_data:
@@ -1372,6 +1375,6 @@ def _build_raw_adv_data(adv_data: AdvertisementData) -> bytes:
                 company_id.to_bytes(2, "little")
                 + (data if isinstance(data, bytes) else bytes(data))
             )
-            result.extend(bytes([len(mfr_bytes) + 1, 0xFF]) + mfr_bytes)
+            add(0xFF, mfr_bytes)
 
     return bytes(result)

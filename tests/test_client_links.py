@@ -11,6 +11,7 @@ from aioesphomeapi import APIClient
 from conftest import PSK, start_server
 
 from bt_proxy import api_server
+from bt_proxy.ble_manager import _build_raw_adv_data
 
 pytestmark = pytest.mark.asyncio
 
@@ -148,3 +149,18 @@ async def test_introduced_client_may_be_quiet(proxy, monkeypatch):
     client = await proxy.client()
     await asyncio.sleep(0.2)
     await asyncio.wait_for(client.device_info(), 2)
+
+
+@pytest.mark.parametrize("size, kept", [(252, True), (253, False)])
+async def test_oversized_field_does_not_lose_the_advertisement(size, kept):
+    raw = _build_raw_adv_data(
+        SimpleNamespace(
+            local_name="sensor",
+            service_uuids=[],
+            service_data={"0000fe95-0000-1000-8000-00805f9b34fb": b"y" * 300},
+            manufacturer_data={0x004C: b"x" * size},
+        )
+    )
+    assert b"sensor" in raw
+    assert (b"x" * size in raw) is kept
+    assert b"yyy" not in raw
