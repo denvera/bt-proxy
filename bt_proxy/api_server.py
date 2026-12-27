@@ -8,12 +8,31 @@ import time
 from typing import Any
 
 from . import EMULATED_ESPHOME_VERSION, proto
-from .ble_manager import BLEManager
+from .ble_manager import BLEConnection, BLEManager
 
 logger = logging.getLogger(__name__)
 
 # How often to flush batched advertisements (seconds)
 ADV_BATCH_INTERVAL = 0.1
+
+# GATT error codes as Home Assistant's client reads them. -1 means the device is gone,
+# and makes the client drop its connection.
+GATT_NOT_CONNECTED = -1
+GATT_ERROR = 0x85  # ESP-IDF's generic ESP_GATT_ERROR
+
+
+def _gatt_error_code(conn: BLEConnection, error: Exception) -> int:
+    """The code to report for a failed GATT operation.
+
+    Only a lost link may be reported as one: a refused read on a working connection
+    must not make the client throw that connection away.
+    """
+    if not conn.connected:
+        return GATT_NOT_CONNECTED
+    code = getattr(error, "code", None)  # the device's own ATT error, from bleak >= 3.0
+    if isinstance(code, int) and 0 < code <= 0xFF:
+        return int(code)
+    return GATT_ERROR
 
 
 class APIConnection:
@@ -275,7 +294,9 @@ class APIConnection:
         ble = self.server.ble_manager
         conn = ble.get_connection(address)
         if not conn:
-            resp = proto.encode_ble_gatt_error_response(address, 0, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, 0, GATT_NOT_CONNECTED
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
             return
 
@@ -291,7 +312,9 @@ class APIConnection:
             )
         except Exception as e:
             logger.error("Error getting services for %016X: %s", address, e)
-            resp = proto.encode_ble_gatt_error_response(address, 0, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, 0, _gatt_error_code(conn, e)
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
 
     async def _handle_gatt_read(self, data: bytes) -> None:
@@ -301,7 +324,9 @@ class APIConnection:
 
         conn = self.server.ble_manager.get_connection(address)
         if not conn:
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, GATT_NOT_CONNECTED
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
             return
 
@@ -311,7 +336,9 @@ class APIConnection:
             self._send_message(proto.MSG_BLE_GATT_READ_RESPONSE, resp)
         except Exception as e:
             logger.error("GATT read error: %s", e)
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, _gatt_error_code(conn, e)
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
 
     async def _handle_gatt_write(self, data: bytes) -> None:
@@ -323,7 +350,9 @@ class APIConnection:
 
         conn = self.server.ble_manager.get_connection(address)
         if not conn:
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, GATT_NOT_CONNECTED
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
             return
 
@@ -333,7 +362,9 @@ class APIConnection:
             self._send_message(proto.MSG_BLE_GATT_WRITE_RESPONSE, resp)
         except Exception as e:
             logger.error("GATT write error: %s", e)
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, _gatt_error_code(conn, e)
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
 
     async def _handle_gatt_read_descriptor(self, data: bytes) -> None:
@@ -343,7 +374,9 @@ class APIConnection:
 
         conn = self.server.ble_manager.get_connection(address)
         if not conn:
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, GATT_NOT_CONNECTED
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
             return
 
@@ -353,7 +386,9 @@ class APIConnection:
             self._send_message(proto.MSG_BLE_GATT_READ_RESPONSE, resp)
         except Exception as e:
             logger.error("GATT read descriptor error: %s", e)
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, _gatt_error_code(conn, e)
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
 
     async def _handle_gatt_write_descriptor(self, data: bytes) -> None:
@@ -371,7 +406,9 @@ class APIConnection:
 
         conn = self.server.ble_manager.get_connection(address)
         if not conn:
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, GATT_NOT_CONNECTED
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
             return
 
@@ -383,7 +420,9 @@ class APIConnection:
             logger.error(
                 "GATT write descriptor error on handle %d: %s", handle, e
             )
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, _gatt_error_code(conn, e)
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
 
     async def _handle_gatt_notify(self, data: bytes) -> None:
@@ -394,7 +433,9 @@ class APIConnection:
 
         conn = self.server.ble_manager.get_connection(address)
         if not conn:
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, GATT_NOT_CONNECTED
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
             return
 
@@ -407,7 +448,9 @@ class APIConnection:
             self._send_message(proto.MSG_BLE_GATT_NOTIFY_RESPONSE, resp)
         except Exception as e:
             logger.error("GATT notify error: %s", e)
-            resp = proto.encode_ble_gatt_error_response(address, handle, -1)
+            resp = proto.encode_ble_gatt_error_response(
+                address, handle, _gatt_error_code(conn, e)
+            )
             self._send_message(proto.MSG_BLE_GATT_ERROR_RESPONSE, resp)
 
     async def _handle_scanner_set_mode(self, data: bytes) -> None:
