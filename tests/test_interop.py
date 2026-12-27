@@ -34,6 +34,7 @@ import time
 import pytest
 from aioesphomeapi import APIClient
 from aioesphomeapi.core import (
+    EncryptionPlaintextAPIError,
     InvalidEncryptionKeyAPIError,
     RequiresEncryptionAPIError,
 )
@@ -105,6 +106,24 @@ async def test_wrong_key_is_rejected_explicitly_and_promptly():
         assert elapsed < TIMEOUT / 2, f"rejection took {elapsed:.2f}s"
     finally:
         await client.disconnect()
+        await server.stop()
+
+
+# ---------------------------------------------------------------------------
+# Encryption turned off again: the client still has a key.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_client_with_a_key_learns_that_the_proxy_has_none():
+    """Home Assistant offers to remove its key on this error, and only on this one."""
+    server, port = await start_server()
+    client = APIClient("127.0.0.1", port, None, noise_psk=PSK_B64)
+    try:
+        with pytest.raises(EncryptionPlaintextAPIError):
+            await asyncio.wait_for(client.connect(login=True), timeout=TIMEOUT)
+    finally:
+        await client.disconnect(force=True)
         await server.stop()
 
 

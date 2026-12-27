@@ -105,7 +105,7 @@ async def test_plaintext_when_keyed_signals_encryption_required():
 
 @pytest.mark.asyncio
 async def test_noise_refused_when_no_key_no_hang():
-    """0x01 with no key: refused cleanly (socket closed), must not hang."""
+    """0x01 with no key: told so (0x00 reply) and closed, must not hang."""
     ble = make_ble()
     server, port = await start_server(ble, encryption_key=None)
     try:
@@ -114,8 +114,8 @@ async def test_noise_refused_when_no_key_no_hang():
         writer.write(b"\x01\x00\x00")
         await writer.drain()
         # Server must close without hanging -> EOF within the timeout.
-        with pytest.raises((asyncio.IncompleteReadError, ConnectionResetError)):
-            await asyncio.wait_for(reader.readexactly(1), 2.0)
+        reply = await asyncio.wait_for(reader.read(), 2.0)
+        assert reply == b"\x00Bad indicator byte"
         writer.close()
     finally:
         await server.stop()

@@ -236,7 +236,7 @@ class APIConnection:
         """Choose the transport from the first byte. Returns False to close.
 
         - ``0x01`` + key    -> Noise handshake; state becomes AUTHENTICATED.
-        - ``0x01`` + no key  -> refuse (nothing to hand the client).
+        - ``0x01`` + no key  -> signal plaintext (0x00 reply), close.
         - ``0x00`` + key     -> signal encryption-required (0x01 frame), close.
         - ``0x00`` + no key  -> plaintext; deprecation warning; state CONNECTED.
         - anything else      -> refuse.
@@ -252,6 +252,9 @@ class APIConnection:
                     "encryption key is configured; refusing",
                     self._peer,
                 )
+                # ESPHome's answer. Its 0x00 tells Home Assistant that encryption was
+                # turned off, so it offers to drop the key instead of failing forever.
+                self.writer.write(b"\x00Bad indicator byte")
                 return False
             helper = NoiseFrameHelper(
                 reader,
