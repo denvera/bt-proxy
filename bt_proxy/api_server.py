@@ -24,6 +24,8 @@ logger = logging.getLogger(__name__)
 # How often to flush batched advertisements (seconds)
 ADV_BATCH_INTERVAL = 0.1
 
+# How long a client may stay silent before it has introduced itself (seconds)
+HANDSHAKE_TIMEOUT = 30.0
 # How long until a client whose host vanished (power cut, unplugged) counts as gone
 # (seconds). No goodbye arrives then, so TCP has to find out.
 DEAD_PEER_TIMEOUT = 60
@@ -196,25 +198,39 @@ class APIConnection:
         """Main loop: select transport, then read and dispatch messages."""
         logger.info("Client connected from %s", self._peer)
         try:
-            # Peek at the first byte to select the transport.
-            first = await self.reader.readexactly(1)
-            if not await self._select_transport(first[0]):
+            if not await asyncio.wait_for(self._open_transport(), HANDSHAKE_TIMEOUT):
                 return
 
             while not self._closed:
-                msg_type, data = await self._transport.read_message()
+                introduced = self._state >= State.AUTHENTICATED
+                msg_type, data = await asyncio.wait_for(
+                    self._transport.read_message(),
+                    None if introduced else HANDSHAKE_TIMEOUT,
+                )
                 await self._handle_message(msg_type, data)
                 await self._transport.drain()
         except NoiseHandshakeError as err:
             logger.warning(
                 "Noise handshake with %s failed: %s", self._peer, err
             )
+        except asyncio.TimeoutError:  # before OSError, which includes it on 3.11+
+            if self._state >= State.AUTHENTICATED:  # not ours: TCP gave up on it
+                logger.info(f"Client {self._peer} vanished")
+            else:
+                logger.warning(
+                    f"Client {self._peer} connected but said nothing; closing"
+                )
         except (asyncio.IncompleteReadError, ConnectionResetError, OSError):
             logger.info("Client %s disconnected", self._peer)
         except Exception:
             logger.exception("Error handling client %s", self._peer)
         finally:
             await self._cleanup()
+
+    async def _open_transport(self) -> bool:
+        """Peek at the first byte to select the transport. Returns False to close."""
+        first = await self.reader.readexactly(1)
+        return await self._select_transport(first[0])
 
     async def _select_transport(self, first_byte: int) -> bool:
         """Choose the transport from the first byte. Returns False to close.

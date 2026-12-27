@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 from types import SimpleNamespace
 
 import pytest
 from aioesphomeapi import APIClient
-from conftest import start_server
+from conftest import PSK, start_server
+
+from bt_proxy import api_server
 
 pytestmark = pytest.mark.asyncio
 
@@ -114,3 +117,34 @@ async def test_new_link_waits_for_the_old_one_to_be_released(
     finish.set()
     await connecting
     assert fake_bleak.instances[-1].is_connected
+
+
+@pytest.mark.parametrize("sent", [b"", b"\x00", b"\x01"])
+async def test_client_that_says_nothing_is_dropped(proxy, monkeypatch, sent):
+    monkeypatch.setattr(api_server, "HANDSHAKE_TIMEOUT", 0.05)
+    if sent == b"\x01":  # half a Noise hello
+        proxy.server.encryption_key = PSK
+    reader, writer = await asyncio.open_connection("127.0.0.1", proxy.port)
+    writer.write(sent)
+
+    assert await asyncio.wait_for(reader.read(), 2) == b""
+
+    await until(lambda: not proxy.server._connections)
+    writer.close()
+
+
+async def test_vanished_client_is_not_called_silent(proxy, caplog):
+    """TCP giving up on a client raises TimeoutError too."""
+    await proxy.client()
+    proxy.server._connections[0].reader.set_exception(
+        TimeoutError(errno.ETIMEDOUT, "Connection timed out")
+    )
+    await until(lambda: not proxy.server._connections)
+    assert "said nothing" not in caplog.text
+
+
+async def test_introduced_client_may_be_quiet(proxy, monkeypatch):
+    monkeypatch.setattr(api_server, "HANDSHAKE_TIMEOUT", 0.05)
+    client = await proxy.client()
+    await asyncio.sleep(0.2)
+    await asyncio.wait_for(client.device_info(), 2)
