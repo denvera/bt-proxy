@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import enum
 import logging
+import socket
 import time
 from typing import Any
 
@@ -22,6 +23,10 @@ logger = logging.getLogger(__name__)
 
 # How often to flush batched advertisements (seconds)
 ADV_BATCH_INTERVAL = 0.1
+
+# How long until a client whose host vanished (power cut, unplugged) counts as gone
+# (seconds). No goodbye arrives then, so TCP has to find out.
+DEAD_PEER_TIMEOUT = 60
 
 # GATT error codes as Home Assistant's client reads them. -1 means the device is gone,
 # and makes the client drop its connection.
@@ -41,6 +46,22 @@ def _gatt_error_code(conn: BLEConnection, error: Exception) -> int:
     if isinstance(code, int) and 0 < code <= 0xFF:
         return int(code)
     return GATT_ERROR
+
+
+def _drop_dead_peers(sock: socket.socket) -> None:
+    """Make TCP close a connection whose other end has vanished.
+
+    Keepalives cover an idle connection, TCP_USER_TIMEOUT one with unsent data.
+    """
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+    for name, value in (
+        ("TCP_KEEPIDLE", DEAD_PEER_TIMEOUT // 2),
+        ("TCP_KEEPINTVL", DEAD_PEER_TIMEOUT // 6),
+        ("TCP_KEEPCNT", 3),
+        ("TCP_USER_TIMEOUT", DEAD_PEER_TIMEOUT * 1000),
+    ):
+        if hasattr(socket, name):  # not every platform has them all
+            sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
 
 
 class State(enum.IntEnum):
@@ -412,7 +433,13 @@ class APIConnection:
             proto.BLE_REQUEST_CONNECT_V3_WITH_CACHE,
             proto.BLE_REQUEST_CONNECT_V3_WITHOUT_CACHE,
         ):
+            # If a client that just left is still releasing its links, let it finish,
+            # or it could cut off the one we are about to make.
+            async with self.server.release_lock:
+                pass
             success, mtu, error = await ble.connect_device(address)
+            if success:
+                self.server.link_owners[address] = self
             resp = proto.encode_ble_device_connection_response(
                 address, success, mtu, error
             )
@@ -421,6 +448,7 @@ class APIConnection:
                 self._send_connections_free()
 
         elif request_type == proto.BLE_REQUEST_DISCONNECT:
+            self.server.link_owners.pop(address, None)
             await ble.disconnect_device(address)
             resp = proto.encode_ble_device_connection_response(
                 address, False, 0, 0
@@ -758,6 +786,7 @@ class APIConnection:
         if self._adv_flush_task:
             self._adv_flush_task.cancel()
             self._adv_flush_task = None
+        await self.server.release_links(self)
         try:
             # Close through the transport when one was selected, so its own
             # _closed guard is set; fall back to the raw writer otherwise (the
@@ -831,6 +860,9 @@ class APIServer:
         #: The 32-byte Noise PSK, or None for deprecated plaintext mode.
         self.encryption_key = encryption_key
         self._connections: list[APIConnection] = []
+        #: The client that last connected to each device; its link ends with it.
+        self.link_owners: dict[int, APIConnection] = {}
+        self.release_lock = asyncio.Lock()
         self._server: asyncio.Server | None = None
 
     async def start(self) -> None:
@@ -861,6 +893,26 @@ class APIServer:
             except asyncio.TimeoutError:
                 logger.warning("Timed out waiting for API server to close")
 
+    async def release_links(self, client: APIConnection) -> None:
+        """Disconnect the devices a departing client leaves behind, as ESPHome does.
+
+        Nobody else would: the link would keep its slot, and most devices accept no
+        other connection while they have one. A link that another client has since
+        connected to (Home Assistant on a new connection, say) stays up.
+        """
+        async with self.release_lock:
+            for address, owner in list(self.link_owners.items()):
+                if owner is not client:
+                    continue
+                del self.link_owners[address]
+                logger.info(
+                    f"Disconnecting {proto.int_to_mac(address)}: its client is gone"
+                )
+                try:
+                    await self.ble_manager.disconnect_device(address)
+                except Exception:
+                    logger.exception(f"Could not disconnect {proto.int_to_mac(address)}")
+
     def remove_connection(self, conn: APIConnection) -> None:
         """Remove a connection from the active list."""
         if conn in self._connections:
@@ -872,6 +924,7 @@ class APIServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        _drop_dead_peers(writer.get_extra_info("socket"))
         conn = APIConnection(reader, writer, self)
         self._connections.append(conn)
         await conn.run()
@@ -884,6 +937,7 @@ class APIServer:
             conn.push_advertisement(address, rssi, address_type, data)
 
     def _on_disconnect(self, address: int) -> None:
+        self.link_owners.pop(address, None)
         for conn in self._connections:
             conn.push_disconnect(address)
 
