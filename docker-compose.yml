@@ -1,7 +1,8 @@
 ---
 services:
   # ESPHome-compatible Bluetooth proxy, see https://github.com/denvera/bt-proxy
-  # It appears in Home Assistant like an ESP32 Bluetooth proxy (ESPHome integration, plaintext API, no encryption).
+  # It appears in Home Assistant like an ESP32 Bluetooth proxy (ESPHome integration). The API is
+  # unencrypted unless BT_PROXY_ENCRYPTION_KEY is set in the .env.
   bt-proxy:
     container_name: bt-proxy
     image: "${BT_PROXY_IMAGE:-ghcr.io/denvera/bt-proxy}:${BT_PROXY_IMAGE_TAG:-latest}"
@@ -18,8 +19,8 @@ services:
       - /etc/localtime:/etc/localtime:ro
       # BlueZ of the host
       - /var/run/dbus:/var/run/dbus
-    # The proxy has no environment variables, only command line options, so the entrypoint passes the values of the
-    # .env as options. Unless set, the device name is
+    # The entrypoint passes the values of the .env as options, except the encryption key, which the proxy reads from
+    # the environment so that it doesn't show up in the process list. Unless set, the device name is
     # ble-<mac> and the friendly name is "BT-Proxy - <mac>". <mac> is the MAC address (without colons) of the
     # default network interface of the host, or the hostname if there is none. A Bluetooth adapter that is soft-blocked by rfkill (the
     # state on a fresh install) is unblocked first, through /dev/rfkill of the privileged container, see

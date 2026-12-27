@@ -130,14 +130,10 @@ uv run python -m bt_proxy --encryption-key "<base64 key>"
 > **Prefer the environment variable in production.** A key passed as a CLI flag
 > is visible to any local user in `ps` output; an environment variable is not.
 
-Then configure the **same** key in Home Assistant's ESPHome device (or in its
-YAML):
+With Docker, pass it as `-e BT_PROXY_ENCRYPTION_KEY="<base64 key>"`. With Docker Compose,
+set `BT_PROXY_ENCRYPTION_KEY` in the `.env` file.
 
-```yaml
-api:
-  encryption:
-    key: "<same base64 key>"
-```
+Then enter the **same** key in Home Assistant when it asks for the encryption key.
 
 An invalid or wrong-length key is a fatal error — the proxy will not silently
 fall back to plaintext.
