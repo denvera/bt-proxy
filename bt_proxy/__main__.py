@@ -6,21 +6,30 @@ import argparse
 import asyncio
 import base64
 import binascii
+import fcntl
+import ipaddress
 import logging
 import os
 import signal
 import socket
+import struct
 import subprocess
 
+from dbus_fast import BusType, Message, MessageType
+from dbus_fast.aio import MessageBus
 from zeroconf import IPVersion
 from zeroconf.asyncio import AsyncServiceInfo, AsyncZeroconf
 
 from . import EMULATED_ESPHOME_VERSION
 from .api_server import APIServer
-from .ble_manager import BLEManager
+from .ble_manager import ADVERT_SILENCE_TIMEOUT, BLEManager
 from .noise import API_ENCRYPTION_NAME
 
 logger = logging.getLogger(__name__)
+
+UNKNOWN_MAC = "00:00:00:00:00:00"
+BT_MAC_RETRY_INTERVAL = 5.0
+BT_MAC_QUERY_TIMEOUT = 5.0
 
 #: Production-preferred way to supply the key: a CLI flag is visible in `ps`.
 ENCRYPTION_KEY_ENV_VAR = "BT_PROXY_ENCRYPTION_KEY"
@@ -37,6 +46,49 @@ UNENCRYPTED_WARNING = (
     "encryption. Unauthenticated operation is DEPRECATED and will become "
     "opt-in in 2.0."
 )
+
+
+def resolve_bind(bind: str) -> str:
+    """Resolve an IPv4 address or Linux interface's primary IPv4 at startup."""
+    try:
+        address = ipaddress.ip_address(bind)
+    except ValueError:
+        try:
+            socket.if_nametoindex(bind)
+        except OSError as exc:
+            raise ValueError(
+                f"{bind!r} is not a valid IP address or an existing interface"
+            ) from exc
+
+        # Linux SIOCGIFADDR returns the interface's primary IPv4 address.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            try:
+                result = fcntl.ioctl(
+                    sock.fileno(), 0x8915, struct.pack("256s", bind.encode())
+                )
+            except OSError as exc:
+                raise ValueError(
+                    f"Cannot get IPv4 address for interface {bind!r}: {exc}"
+                ) from exc
+        address = ipaddress.IPv4Address(result[20:24])
+
+    if not isinstance(address, ipaddress.IPv4Address):
+        raise ValueError("--bind supports IPv4 addresses only")
+    if (
+        address.is_unspecified
+        or address.is_multicast
+        or str(address) == "255.255.255.255"
+    ):
+        raise ValueError("--bind requires a specific local unicast IPv4 address")
+
+    # Reject unavailable addresses before waiting for Bluetooth or advertising.
+    local_ip = str(address)
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        try:
+            sock.bind((local_ip, 0))
+        except OSError as exc:
+            raise ValueError(f"Cannot bind to {local_ip}: {exc}") from exc
+    return local_ip
 
 
 def load_encryption_key(cli_value: str | None) -> bytes | None:
@@ -96,7 +148,13 @@ def get_local_ip() -> str:
 
 
 def get_bt_mac(adapter: str | None = None) -> str:
-    """Get the Bluetooth adapter MAC address."""
+    """Get the MAC address of bluetoothd's default controller.
+
+    Only meaningful without ``--adapter``: ``bluetoothctl show`` reports the
+    *default* controller, which on a host with several radios is not
+    necessarily the one bt-proxy scans with. For a named adapter use
+    :func:`get_adapter_mac`.
+    """
     try:
         result = subprocess.run(
             ["bluetoothctl", "show"],
@@ -118,11 +176,83 @@ def get_bt_mac(adapter: str | None = None) -> str:
         with open("/sys/class/bluetooth/hci0/address") as f:
             return f.read().strip().upper()
     except Exception:
-        return "00:00:00:00:00:00"
+        return UNKNOWN_MAC
+
+
+async def get_adapter_mac(adapter: str) -> str:
+    """Get the address of the named BlueZ adapter (e.g. ``hci1``) over D-Bus.
+
+    Returns UNKNOWN_MAC while bluetoothd or that adapter is not available, so
+    the caller keeps waiting for *this* adapter instead of falling back to
+    another controller (which would hand Home Assistant a different identity).
+    """
+    try:
+        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    except OSError:
+        # The system bus socket can be missing or refuse us at runtime (e.g.
+        # not mounted into a container yet); there is nothing to check first.
+        return UNKNOWN_MAC
+    try:
+        reply = await bus.call(
+            Message(
+                destination="org.bluez",
+                path=f"/org/bluez/{adapter}",
+                interface="org.freedesktop.DBus.Properties",
+                member="Get",
+                signature="ss",
+                body=["org.bluez.Adapter1", "Address"],
+            )
+        )
+    finally:
+        bus.disconnect()
+    if reply is None or reply.message_type != MessageType.METHOD_RETURN:
+        # bluetoothd not running, or it does not know this adapter (yet)
+        return UNKNOWN_MAC
+    return str(reply.body[0].value).upper()
+
+
+async def read_bt_mac(adapter: str | None = None) -> str:
+    """MAC that identifies this proxy: the named adapter's, else the default's."""
+    if adapter:
+        try:
+            return await asyncio.wait_for(
+                get_adapter_mac(adapter), timeout=BT_MAC_QUERY_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            # A wedged bluetoothd never replies; let the caller warn and retry.
+            return UNKNOWN_MAC
+    return get_bt_mac()
+
+
+async def wait_for_bt_mac(adapter: str | None = None) -> str:
+    """Block until the adapter MAC can be read.
+
+    The MAC is the device identity Home Assistant stores, so starting before
+    bluetoothd / the adapter is up and advertising 00:00:00:00:00:00 makes HA
+    flag the proxy as a conflicting device. With ``--adapter`` it waits for
+    that adapter's own address: on a host with several controllers, the
+    default controller's MAC would make HA reject the proxy (issue #14).
+    """
+    mac = await read_bt_mac(adapter)
+    if mac != UNKNOWN_MAC:
+        return mac
+    logger.warning(
+        f"Bluetooth adapter {adapter or '(default)'} MAC not available yet (is "
+        f"bluetoothd running and the adapter present and powered?); retrying "
+        f"every {int(BT_MAC_RETRY_INTERVAL)}s"
+    )
+    while mac == UNKNOWN_MAC:
+        await asyncio.sleep(BT_MAC_RETRY_INTERVAL)
+        mac = await read_bt_mac(adapter)
+    return mac
 
 
 async def register_mdns(
-    name: str, port: int, mac: str, encrypted: bool = False
+    name: str,
+    port: int,
+    mac: str,
+    bind_address: str | None = None,
+    encrypted: bool = False,
 ) -> tuple[AsyncZeroconf, AsyncServiceInfo]:
     """Register the service via mDNS so Home Assistant can discover it.
 
@@ -130,7 +260,7 @@ async def register_mdns(
     the Noise protocol name, which is how Home Assistant knows to ask for the
     encryption key. With no key it keeps its historical empty value.
     """
-    local_ip = get_local_ip()
+    local_ip = bind_address if bind_address is not None else get_local_ip()
     logger.info("Advertising mDNS on %s:%d", local_ip, port)
 
     # ESPHome devices advertise as _esphomelib._tcp.local.
@@ -149,19 +279,25 @@ async def register_mdns(
         server=f"{name}.local.",
     )
 
-    zc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+    if bind_address is None:
+        zc = AsyncZeroconf(ip_version=IPVersion.V4Only)
+    else:
+        zc = AsyncZeroconf(interfaces=[bind_address], ip_version=IPVersion.V4Only)
     await zc.async_register_service(info)
     return zc, info
 
 
 async def async_main(args: argparse.Namespace, encryption_key: bytes | None) -> None:
     """Async main entry point."""
-    bt_mac = get_bt_mac(args.adapter)
+    if args.bind_address is not None:
+        logger.info("Network bind: %s -> %s", args.bind, args.bind_address)
+    bt_mac = await wait_for_bt_mac(args.adapter)
     logger.info("Bluetooth MAC: %s", bt_mac)
 
     ble_manager = BLEManager(
         max_connections=args.max_connections,
         adapter=args.adapter,
+        advert_timeout=args.advert_timeout,
     )
 
     server = APIServer(
@@ -171,15 +307,21 @@ async def async_main(args: argparse.Namespace, encryption_key: bytes | None) -> 
         mac_address=bt_mac,
         bt_mac_address=bt_mac,
         port=args.port,
+        host=args.bind_address or "0.0.0.0",
         encryption_key=encryption_key,
     )
 
     # Register mDNS
     zc, service_info = await register_mdns(
-        args.name, args.port, bt_mac, encrypted=encryption_key is not None
+        args.name,
+        args.port,
+        bt_mac,
+        args.bind_address,
+        encrypted=encryption_key is not None,
     )
 
-    # Start BLE scanning
+    # Start BLE scanning, and keep it going when bluetoothd restarts
+    ble_manager.start_bluez_watch()
     await ble_manager.start_scanning()
 
     # Start API server
@@ -229,6 +371,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="ESPHome-compatible Bluetooth Proxy for Raspberry Pi"
     )
     parser.add_argument(
+        "--advert-timeout",
+        type=float,
+        default=ADVERT_SILENCE_TIMEOUT,
+        help=(
+            "Restart the scanner after this many seconds without any "
+            "advertisement, even though it reports running (e.g. 300). Leave it "
+            "off where long silences are normal. Default: 0 (off)."
+        ),
+    )
+    parser.add_argument(
         "--name",
         default=_env_default("BT_PROXY_NAME", "bt-proxy"),
         help="Device name (env: BT_PROXY_NAME; default: bt-proxy)",
@@ -246,6 +398,16 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=int(_env_default("BT_PROXY_PORT", "6053")),
         help="API server port (env: BT_PROXY_PORT; default: 6053)",
+    )
+    parser.add_argument(
+        "--bind",
+        default=None,
+        metavar="IPV4_OR_INTERFACE",
+        help=(
+            "Bind the API and mDNS to an IPv4 address or Linux interface "
+            "(e.g. 10.5.1.5 or enp3s0). Interface names use their primary IPv4 "
+            "at startup. Default: all IPv4 interfaces."
+        ),
     )
     parser.add_argument(
         "--max-connections",
@@ -283,7 +445,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    try:
+        args.bind_address = resolve_bind(args.bind) if args.bind is not None else None
+    except ValueError as exc:
+        parser.error(str(exc))
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),

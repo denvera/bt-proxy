@@ -41,7 +41,8 @@ uv run python -m bt_proxy
 | `--friendly-name` | `Bluetooth Proxy` | Human-readable name |
 | `--port` | `6053` | API server TCP port |
 | `--max-connections` | `3` | Max concurrent BLE GATT connections |
-| `--adapter` | system default | Bluetooth adapter (e.g. `hci0`) |
+| `--adapter` | system default | Bluetooth adapter (e.g. `hci0`). Its MAC is the proxy's identity in Home Assistant; set it on hosts with more than one controller |
+| `--advert-timeout` | `0` (off) | Restart the scanner after this many seconds without any advertisement (see [Scanner liveness](#scanner-liveness)) |
 | `--encryption-key` | none | Base64 Noise PSK; also `BT_PROXY_ENCRYPTION_KEY` env var (see [Encryption](#encryption)) |
 | `--log-level` | `INFO` | Logging verbosity |
 
@@ -50,6 +51,38 @@ uv run python -m bt_proxy
 ```bash
 uv run python -m bt_proxy --name living-room-proxy --friendly-name "Living Room BT Proxy" --log-level DEBUG
 ```
+
+### Scanner liveness
+
+A scanner start that BlueZ accepts does not prove the radio is receiving. The proxy can
+report `RUNNING` while it gets no advertisements, for example when a controller accepts
+the start and then delivers nothing, or when `bluetoothd` restarts underneath a running
+scanner. Home Assistant then keeps counting the proxy as a Bluetooth source. Three checks
+cover this:
+
+- **`bluetoothd` restarts (always on).** The proxy watches on D-Bus which process owns
+  `org.bluez`. When that changes, after a crash or a `systemctl restart bluetooth`, it tells
+  Home Assistant that the scanner and any connections are gone, waits for the adapter and
+  starts a new scanner. If that fails, or `bluetoothd` keeps restarting, it tries about
+  once a minute. While `bluetoothd` is stopped the scanner waits for it to come back.
+- **Advertisement watchdog (optional, off by default).** Turn it on with
+  `--advert-timeout SECONDS`, for example `--advert-timeout 300`. If no advertisement
+  arrives for that long while the scanner should be running, the proxy reports
+  `SCANNER_STATE_FAILED` and restarts the scanner about a minute later. It checks every
+  30 s, and advertisements count even when no client is connected.
+
+  It suits places with steady BLE traffic, where silence means something is wrong. Leave
+  it off, or set a long timeout, where only a few devices are in range: they may go quiet
+  for minutes (many stop advertising while connected), and the watchdog would keep
+  restarting a healthy scanner.
+- **Adapter power (with `--adapter`).** BlueZ accepts a passive-scan request against an
+  unpowered adapter, then fails to register the advertisement monitor. That failure never
+  reaches the client, and the attempt can leave BlueZ refusing every later passive scan
+  (`Failed to Add Adv Patterns Monitor with status 0x0a`, busy) even after the adapter is
+  powered on again. So the proxy reads the adapter's `Powered` property over D-Bus before
+  it starts a scan. If the adapter is off, it reports `SCANNER_STATE_FAILED`, does not
+  start, and checks again every minute. The query is best-effort and time-bounded. If it
+  cannot be answered (no dbus-fast, no D-Bus, a timeout), the scan starts as usual.
 
 ## How It Works
 
@@ -138,7 +171,28 @@ docker run -d \
 
 > `--net=host` is required for mDNS discovery. `--privileged` grants access to the Bluetooth adapter — alternatively use `--cap-add=NET_ADMIN --cap-add=NET_RAW` with explicit device mounts.
 
+### Docker Compose
+
+`docker-compose.yml` and `.env.example` in this repository run the image with Docker Compose:
+
+```bash
+cp .env.example .env    # optional, every option has a default
+docker compose up -d
+```
+
+The options of the `.env` are passed to `bt-proxy` as command line options. Unless `BT_PROXY_NAME` and
+`BT_PROXY_FRIENDLY_NAME` are set, the device name is `ble-<mac>` and the friendly name `BT-Proxy - <mac>`, with
+the MAC address of the default network interface of the host. The API listens on port 6054 by default, so the proxy can run on
+the same host as the [Linux Voice Assistant](https://github.com/OHF-Voice/linux-voice-assistant), which uses 6053.
+Unless `BT_PROXY_RFKILL_UNBLOCK` is `false`, the container unblocks a Bluetooth adapter that is soft-blocked by
+rfkill (see below) through `/dev/rfkill` and powers it on before the proxy starts.
+
 ## Running as a Service
+
+The unit runs the virtualenv that `uv sync` creates in `/opt/bt-proxy/.venv`, so
+`uv` doesn't need to be on root's `PATH`. If you cloned somewhere else, adjust
+`WorkingDirectory` and `ExecStart` to match. After pulling updates, re-run
+`uv sync` and restart the service.
 
 Copy the unit file and enable it:
 
@@ -148,8 +202,8 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now bt-proxy
 ```
 
-> This unit runs the app via `uv`. On a **Raspberry Pi Zero (ARMv6)** `uv` has no
-> build — use [`deploy/install.sh`](deploy/README.md) instead, which sets up a
+> This unit needs the virtualenv from `uv sync`. On a **Raspberry Pi Zero (ARMv6)** `uv`
+> has no build — use [`deploy/install.sh`](deploy/README.md) instead, which sets up a
 > plain venv and its own unit. Both read config from `/etc/bt-proxy/bt-proxy.env`
 > (`BT_PROXY_ENCRYPTION_KEY`, `BT_PROXY_NAME`, `BT_PROXY_FRIENDLY_NAME`).
 
@@ -311,6 +365,24 @@ sudo systemctl enable --now bt-proxy-watchdog.timer
 > how you run the proxy. Under Docker, point it at the container logs instead,
 > e.g. `docker logs --since 3m bt-proxy 2>&1 | grep -q ...`.
 
+## Connection cleanup and regression tests
+
+A Bluetooth link ending does not necessarily mean that the client's local
+D-Bus connection has been released. The proxy explicitly awaits Bleak's
+`disconnect()` even after `is_connected` becomes false. It also cleans up failed
+or cancelled connection attempts before retrying, and ignores stale callbacks
+from superseded clients so they cannot untrack a new connection.
+
+Run the hardware-independent lifecycle regression tests from the repository root:
+
+```bash
+uv run --extra test pytest
+```
+
+No Bluetooth adapter, BlueZ daemon, or Home Assistant connection is needed. The tests include 300
+simulated peripheral disconnects, failed retries, cancellation, and stale
+callbacks, checking that client resources are released.
+
 ## Architecture
 
 ```
@@ -320,4 +392,13 @@ bt_proxy/
 ├── proto.py           # Protobuf encoding/decoding, message IDs, wire protocol
 ├── ble_manager.py     # BLE scanning and GATT connections (bleak)
 └── api_server.py      # ESPHome Native API TCP server
+
+tests/                 # pytest; no radio needed
+```
+
+## Tests
+
+```bash
+pip install -e '.[test]'
+pytest
 ```

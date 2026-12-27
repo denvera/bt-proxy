@@ -2,9 +2,8 @@
 Description=Bluetooth Proxy (ESPHome-compatible)
 # BlueZ must be up before we talk to the adapter over D-Bus; the network must be
 # up for mDNS discovery. (Kept in sync with deploy/bt-proxy.service.)
-After=bluetooth.target network-online.target dbus.service
-Wants=bluetooth.target network-online.target
-Requires=dbus.service
+After=network-online.target bluetooth.service dbus.service
+Wants=network-online.target bluetooth.service
 
 [Service]
 Type=simple
@@ -21,9 +20,9 @@ WorkingDirectory=/opt/bt-proxy
 # word-splits an expanded arg string on whitespace, breaking a multi-word name.
 # Without a key the proxy still starts, but runs UNENCRYPTED (deprecated).
 EnvironmentFile=-/etc/bt-proxy/bt-proxy.env
-# This unit runs the app via `uv`. On a Raspberry Pi Zero (ARMv6) uv has no
-# build -- use deploy/install.sh + deploy/bt-proxy.service (a plain venv) there.
-ExecStart=uv run python -m bt_proxy --log-level INFO
+# This unit runs the venv that `uv sync` creates. On a Raspberry Pi Zero (ARMv6) uv
+# has no build -- use deploy/install.sh + deploy/bt-proxy.service there.
+ExecStart=/opt/bt-proxy/.venv/bin/python -m bt_proxy --log-level INFO
 Restart=on-failure
 RestartSec=10
 TimeoutStopSec=15

@@ -1,9 +1,9 @@
 [Unit]
 Description=Bluetooth Proxy (ESPHome-compatible)
-# BlueZ must be up before we try to talk to the adapter over D-Bus.
-After=bluetooth.target network-online.target dbus.service
-Wants=bluetooth.target network-online.target
-Requires=dbus.service
+# BlueZ must be up before we talk to the adapter over D-Bus; the network must be
+# up for mDNS discovery. (Kept in sync with ../bt-proxy.service.)
+After=network-online.target bluetooth.service dbus.service
+Wants=network-online.target bluetooth.service
 
 [Service]
 Type=simple

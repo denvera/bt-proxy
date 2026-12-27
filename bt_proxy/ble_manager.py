@@ -32,6 +32,14 @@ except ImportError:  # pragma: no cover - older bleak layout
         OrPattern,
     )
 
+try:  # bleak's own dependency on Linux; absent elsewhere, and then we simply
+    # cannot answer "is the adapter powered?" and never pretend to.
+    from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+    from dbus_fast import BusType, Message, MessageType
+    from dbus_fast.aio import MessageBus
+except ImportError:  # pragma: no cover - non-BlueZ platforms
+    MessageBus = None  # type: ignore[assignment,misc]
+
 from . import proto
 
 logger = logging.getLogger(__name__)
@@ -44,6 +52,11 @@ MTU_ACQUIRE_TIMEOUT = 10.0
 CONNECT_TIMEOUT = 30.0
 CONNECT_RETRY_DELAY = 2.0
 CONNECT_MAX_RETRIES = 3
+
+# How long to wait on D-Bus when asking BlueZ whether the adapter is powered.
+# Short: the answer is only used to refuse a false "running", and a wedged
+# bluetoothd is exactly when this call hangs, so it must not delay the start.
+ADAPTER_POWER_QUERY_TIMEOUT = 5.0
 
 # Per-device connect-failure backoff. Home Assistant retries failed connections
 # aggressively; without a brake we relay every retry straight to BlueZ and the
@@ -73,6 +86,28 @@ SCAN_START_RETRY_DELAY = 2.0
 # self-heals from a transient failure (or a manual adapter reset) without
 # hammering the controller.
 SCAN_REARM_INTERVAL = 60.0
+
+# A scanner that BlueZ ACCEPTED is not a scanner that is working. StartDiscovery can
+# return success while the controller delivers nothing at all: a controller whose firmware
+# handshake fails ("Reading QCA version information failed (-110)") still accepts the call,
+# and so does one whose single discovery session another scanner stack has taken over.
+# Setting `_scanning` from the start call alone therefore makes a dead radio
+# indistinguishable from a quiet one — the proxy reports RUNNING, the re-arm loop exits
+# satisfied, and nothing further is logged. So liveness is measured from advertisements
+# arriving, not from the API call returning: if none arrive for this long while we believe
+# we are scanning, tear the scanner down and re-arm it. Off (0) by default: silence only
+# proves something where there is steady BLE traffic, and on a quiet site this would keep
+# restarting a healthy scanner. Opt in with --advert-timeout.
+ADVERT_SILENCE_TIMEOUT = 0.0
+ADVERT_WATCHDOG_INTERVAL = 30.0
+
+# How often to check whether bluetoothd was replaced, on top of being told by D-Bus
+# (see _bluez_watch_loop).
+BLUEZ_WATCH_INTERVAL = 60.0
+# A restarted bluetoothd takes its bus name before it has registered and powered the
+# adapter. Starting in that gap fails, and a passive start that fails there could get
+# passive scanning written off for the whole process, so give the adapter this long.
+ADAPTER_READY_TIMEOUT = 30.0
 
 # Passive scanning via the BlueZ AdvertisementMonitor1 D-Bus interface needs
 # BlueZ >= 5.56 (and the daemon started with --experimental). On older BlueZ
@@ -145,6 +180,8 @@ class BLEConnection:
         self._on_disconnect = on_disconnect
         self._on_notify = on_notify
         self._notify_handles: set[int] = set()
+        self._cleanup_task: asyncio.Task[None] | None = None
+        self._connecting_client: BleakClient | None = None
 
     @property
     def connected(self) -> bool:
@@ -155,8 +192,24 @@ class BLEConnection:
         return self._mtu_size
 
     def _disconnected_callback(self, client: BleakClient) -> None:
+        if client is not self.client:
+            # A late callback from an earlier connect attempt's client must not
+            # tear down the live one.
+            logger.info("Ignoring stale disconnect callback for %s", self.mac)
+            return
+        if self._cleanup_task is not None:
+            return
         logger.info("Device %s disconnected", self.mac)
         self._notify_handles.clear()
+        # Bleak 3 keeps its D-Bus socket after a peripheral disconnect until
+        # disconnect() is explicitly awaited, even when is_connected is false.
+        # Not while connect() is still running for this client: bleak retries a
+        # mid-connect drop itself, and closing the bus under it breaks that.
+        # connect() cleans up if the attempt fails.
+        if client is not self._connecting_client:
+            self._cleanup_task = asyncio.create_task(
+                self._disconnect_client(client)
+            )
         self._on_disconnect(self.address)
 
     async def connect(self, ble_device: BLEDevice | None = None) -> None:
@@ -165,6 +218,8 @@ class BLEConnection:
         If ble_device is provided (from scanner cache), use it directly.
         Otherwise fall back to MAC string.
         """
+        # Finish the previous attempt's bus cleanup before replacing its client.
+        await self.disconnect()
         logger.info("Connecting to %s", self.mac)
         target: BLEDevice | str = ble_device if ble_device else self.mac
         self.client = BleakClient(
@@ -172,18 +227,26 @@ class BLEConnection:
             disconnected_callback=self._disconnected_callback,
             timeout=CONNECT_TIMEOUT,
         )
-        await self.client.connect()
-        await self._acquire_mtu()
-        # A genuine connection is actually connected once connect() returns.
-        # If BlueZ reports success but the link isn't really up (a phantom
-        # connection — typically when bluetoothd is wedged and holding stale
-        # state), treat it as a failure so the caller backs off instead of
-        # "succeeding" with a dead handle that fails every subsequent GATT op.
-        if not self.client.is_connected:
-            raise BleakError(
-                f"phantom connection to {self.mac}: BlueZ reported success "
-                f"but the device is not connected"
-            )
+        self._connecting_client = self.client
+        try:
+            await self.client.connect()
+            await self._acquire_mtu()
+            # A genuine connection is actually connected once connect() returns.
+            # If BlueZ reports success but the link isn't really up (a phantom
+            # connection — typically when bluetoothd is wedged and holding stale
+            # state), treat it as a failure so the caller backs off instead of
+            # "succeeding" with a dead handle that fails every subsequent GATT op.
+            if not self.client.is_connected:
+                raise BleakError(
+                    f"phantom connection to {self.mac}: BlueZ reported success "
+                    f"but the device is not connected"
+                )
+        except BaseException:
+            # Failed or cancelled attempts can also own a D-Bus connection.
+            await self.disconnect()
+            raise
+        finally:
+            self._connecting_client = None
         logger.info("Connected to %s (MTU=%d)", self.mac, self.mtu_size)
 
     async def _acquire_mtu(self) -> None:
@@ -210,11 +273,22 @@ class BLEConnection:
             self._mtu_size = mtu_size
 
     async def disconnect(self) -> None:
-        """Disconnect from the BLE device."""
+        """Release the client and its D-Bus socket, including after link loss."""
         self._notify_handles.clear()
-        if self.client and self.client.is_connected:
-            logger.info("Disconnecting from %s", self.mac)
-            await self.client.disconnect()
+        client, self.client = self.client, None
+        task, self._cleanup_task = self._cleanup_task, None
+        if task is not None:
+            # The remote-disconnect callback already started this cleanup.
+            await asyncio.shield(task)
+        elif client is not None:
+            await self._disconnect_client(client)
+
+    async def _disconnect_client(self, client: BleakClient) -> None:
+        """Best-effort cleanup; report failures without masking a connect error."""
+        try:
+            await client.disconnect()
+        except Exception:
+            logger.warning("Client cleanup failed for %s", self.mac, exc_info=True)
 
     async def get_services(self) -> list[bytes]:
         """Discover GATT services and return encoded service messages."""
@@ -383,7 +457,12 @@ def _bleak_props_to_int(properties: list[str]) -> int:
 class BLEManager:
     """Manages BLE scanning and active connections."""
 
-    def __init__(self, max_connections: int = 3, adapter: str | None = None):
+    def __init__(
+        self,
+        max_connections: int = 3,
+        adapter: str | None = None,
+        advert_timeout: float = ADVERT_SILENCE_TIMEOUT,
+    ):
         self.max_connections = max_connections
         self._adapter = adapter
         self._connections: dict[int, BLEConnection] = {}
@@ -408,6 +487,19 @@ class BLEManager:
         self._scanning = False
         # Background task that slowly re-arms the scanner after a failed start.
         self._scan_rearm_task: asyncio.Task | None = None
+        # Advertisement watchdog: proves the scanner is actually receiving, not just
+        # that BlueZ accepted the start call. See ADVERT_SILENCE_TIMEOUT.
+        self._advert_timeout = advert_timeout
+        self._last_advert = 0.0
+        self._advert_watchdog_task: asyncio.Task | None = None
+        # bluetoothd restart detection: the bus name that owned org.bluez when we last
+        # looked ("" = not running, None = never looked). See _bluez_watch_loop.
+        self._bluez_watch_task: asyncio.Task | None = None
+        self._bluez_owner: str | None = None
+        self._bluez_recovered_at = float("-inf")
+        # Serialises scanner starts and teardowns: set_scan_mode, the re-arm loop and a
+        # bluetoothd restart can overlap, and must not each start a scanner.
+        self._scan_lock = asyncio.Lock()
         self._adv_callback: Callable[
             [int, int, int, bytes], None
         ] | None = None
@@ -441,6 +533,11 @@ class BLEManager:
         self, device: BLEDevice, advertisement_data: AdvertisementData
     ) -> None:
         """Called by BleakScanner for each advertisement."""
+        # The watchdog's only evidence that the radio is alive. Stamped before the
+        # early return below, so a proxy with no client attached still counts as
+        # receiving rather than looking silent.
+        self._last_advert = time.monotonic()
+
         # Cache the BLEDevice object for use in connections
         self._device_cache[device.address.upper()] = device
 
@@ -466,7 +563,12 @@ class BLEManager:
         self._adv_callback(address_int, rssi, address_type, raw_data)
 
     async def start_scanning(self) -> None:
-        """Start BLE scanning.
+        """Start BLE scanning, unless it is already running."""
+        async with self._scan_lock:
+            await self._start_scanning()
+
+    async def _start_scanning(self) -> None:
+        """Start BLE scanning (call with _scan_lock held).
 
         Honours the client-requested mode, but only runs passive scanning if
         BlueZ supports it. If a requested passive scan can't be started it
@@ -492,6 +594,17 @@ class BLEManager:
         )
         if self._scanner_state_callback:
             self._scanner_state_callback(proto.SCANNER_STATE_STARTING)
+
+        # Ask before starting, not after: see _adapter_powered.
+        if await self._adapter_powered() is False:
+            logger.error(
+                f"Not starting the BLE scanner: {self._adapter} is powered off. "
+                f"On the host check 'rfkill list' and power it on ('bluetoothctl "
+                f"power on' or 'sudo hciconfig {self._adapter} up'). Will re-try "
+                f"every {int(SCAN_REARM_INTERVAL)}s."
+            )
+            await self._fail_scanner_start()
+            return
 
         try:
             if use_passive:
@@ -544,16 +657,80 @@ class BLEManager:
                     f"restarting bluetoothd is not enough. Will re-try every "
                     f"{int(SCAN_REARM_INTERVAL)}s."
                 )
-            await self._teardown_scanner()
-            self._scanning = False
-            if self._scanner_state_callback:
-                self._scanner_state_callback(proto.SCANNER_STATE_FAILED)
-            self._schedule_scan_rearm()
+            await self._fail_scanner_start()
             return
 
         self._scanning = True
+        # Give the fresh scanner a full silence budget before the watchdog may judge it.
+        self._last_advert = time.monotonic()
+        self._start_advert_watchdog()
         if self._scanner_state_callback:
             self._scanner_state_callback(proto.SCANNER_STATE_RUNNING)
+
+    async def _fail_scanner_start(self) -> None:
+        """Tear down, report FAILED to the client, and re-arm slowly.
+
+        Shared by both ways a start can fail: an exception from BlueZ, and a
+        start that "succeeded" against an adapter that is not powered.
+        """
+        await self._teardown_scanner()
+        self._scanning = False
+        if self._scanner_state_callback:
+            self._scanner_state_callback(proto.SCANNER_STATE_FAILED)
+        self._schedule_scan_rearm()
+
+    async def _adapter_powered(self) -> bool | None:
+        """Is the controller actually powered? None when we cannot tell.
+
+        BlueZ accepts a passive-scan request against an unpowered adapter and then
+        fails to register the advertisement monitor. That failure only reaches
+        bluetoothd's log: bleak's start() returns cleanly and the proxy would report
+        RUNNING for a radio that cannot receive. Worse, the attempt can leave BlueZ
+        refusing every later passive scan ("Failed to Add Adv Patterns Monitor with
+        status 0x0a", busy) even once the adapter is back on. So ask first, and don't
+        start a scanner on an adapter that is off.
+
+        Best-effort by design: any failure to ask returns None, and a None
+        never blocks a scanner that is otherwise working.
+        """
+        if MessageBus is None:
+            return None
+        adapter = self._adapter
+        if adapter is None:
+            # bleak picks the first powered adapter itself, and raises if there
+            # is none, so there is nothing to check (and it need not be hci0).
+            return None
+        bus = None
+        try:
+            bus = await asyncio.wait_for(
+                MessageBus(bus_type=BusType.SYSTEM).connect(),
+                timeout=ADAPTER_POWER_QUERY_TIMEOUT,
+            )
+            reply = await asyncio.wait_for(
+                bus.call(
+                    Message(
+                        destination="org.bluez",
+                        path=f"/org/bluez/{adapter}",
+                        interface="org.freedesktop.DBus.Properties",
+                        member="Get",
+                        signature="ss",
+                        body=["org.bluez.Adapter1", "Powered"],
+                    )
+                ),
+                timeout=ADAPTER_POWER_QUERY_TIMEOUT,
+            )
+            if reply is None or reply.message_type is MessageType.ERROR:
+                return None
+            return bool(reply.body[0].value)
+        except Exception as e:
+            logger.debug("Could not read adapter power state: %s", e)
+            return None
+        finally:
+            if bus is not None:
+                try:
+                    bus.disconnect()
+                except Exception:
+                    pass
 
     async def _start_scanner(self, passive: bool) -> None:
         """Create and start a BleakScanner in the given mode."""
@@ -615,6 +792,65 @@ class BLEManager:
         except Exception:
             pass
 
+    def _start_advert_watchdog(self) -> None:
+        """Ensure a single watchdog task is checking that advertisements arrive."""
+        if self._advert_timeout <= 0:
+            return
+        if self._advert_watchdog_task is None or self._advert_watchdog_task.done():
+            self._advert_watchdog_task = asyncio.ensure_future(
+                self._advert_watchdog_loop()
+            )
+
+    def _cancel_advert_watchdog(self) -> None:
+        task = self._advert_watchdog_task
+        self._advert_watchdog_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _advert_watchdog_loop(self) -> None:
+        """Tear the scanner down if it stops receiving while claiming to run.
+
+        `start_scanning` sets `_scanning` when StartDiscovery succeeds, which on its own
+        leaves a controller that accepted the call and then delivered nothing
+        indistinguishable from a healthy one — to this process, to Home Assistant, and to
+        anything downstream reading the proxy's scanner state. This is what tells them
+        apart.
+
+        On a trip we report FAILED (so the client stops trusting this proxy) and hand
+        over to the ordinary re-arm loop rather than restarting here, keeping one recovery
+        path instead of two. If the controller is wedged at the HCI level the re-arm will
+        keep failing loudly, which is the correct outcome — that needs an adapter reset,
+        not a retry.
+        """
+        try:
+            while True:
+                await asyncio.sleep(ADVERT_WATCHDOG_INTERVAL)
+                if not self._scanning or self._advert_timeout <= 0:
+                    continue
+                silent_for = time.monotonic() - self._last_advert
+                if silent_for < self._advert_timeout:
+                    continue
+                adapter = self._adapter or "hci0"
+                logger.error(
+                    f"No BLE advertisement in {int(silent_for)}s while the scanner "
+                    f"reported running — the controller has stopped receiving. "
+                    f"Tearing the scanner down and re-arming every "
+                    f"{int(SCAN_REARM_INTERVAL)}s. If this repeats, {adapter} is wedged "
+                    f"and needs an adapter reset (see the start-failure message); "
+                    f"--advert-timeout 0 disables this check."
+                )
+                await self._teardown_scanner()
+                self._scanning = False
+                if self._scanner_state_callback:
+                    self._scanner_state_callback(proto.SCANNER_STATE_FAILED)
+                self._schedule_scan_rearm()
+                return
+        finally:
+            # Only clear our own handle: a cancelled watchdog can finish after a
+            # restart has already started its replacement.
+            if self._advert_watchdog_task is asyncio.current_task():
+                self._advert_watchdog_task = None
+
     def _schedule_scan_rearm(self) -> None:
         """Ensure a single background task is slowly re-arming the scanner."""
         if self._scan_rearm_task is None or self._scan_rearm_task.done():
@@ -639,6 +875,151 @@ class BLEManager:
                 await self.start_scanning()
         finally:
             self._scan_rearm_task = None
+
+    def start_bluez_watch(self) -> None:
+        """Start watching for bluetoothd restarts; cleanup() stops it."""
+        if MessageBus is not None and self._bluez_watch_task is None:
+            self._bluez_watch_task = asyncio.ensure_future(
+                self._bluez_watch_loop()
+            )
+
+    async def _bluez_watch_loop(self) -> None:
+        """Notice when a different bluetoothd process has taken over.
+
+        A scanner belongs to the bluetoothd it was started on. When that process is
+        replaced, nothing tells us or bleak: the start succeeded long ago and the new
+        daemon simply never sends anything. So keep an eye on who owns the org.bluez
+        bus name. Every process gets a new one, crash or not, and asking D-Bus needs
+        neither advertisements nor an answer from bluetoothd (nor does it start it).
+        D-Bus announces a change of owner; the periodic check is only a safety net.
+        """
+        changed = asyncio.Event()
+
+        def on_message(msg: Message) -> None:
+            if msg.member == "NameOwnerChanged":
+                changed.set()
+
+        async def ask_dbus(member: str, arg: str) -> Message:
+            return await bus.call(
+                Message(
+                    destination="org.freedesktop.DBus",
+                    path="/org/freedesktop/DBus",
+                    interface="org.freedesktop.DBus",
+                    member=member,
+                    signature="s",
+                    body=[arg],
+                )
+            )
+
+        bus = None
+        try:
+            while True:
+                try:
+                    if bus is None or not bus.connected:
+                        bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+                        bus.add_message_handler(on_message)
+                        await ask_dbus(
+                            "AddMatch",
+                            "type='signal',sender='org.freedesktop.DBus',"
+                            "member='NameOwnerChanged',arg0='org.bluez'",
+                        )
+                    changed.clear()
+                    reply = await ask_dbus("GetNameOwner", "org.bluez")
+                    running = reply.message_type is MessageType.METHOD_RETURN
+                    await self._check_bluez_owner(reply.body[0] if running else "")
+                except Exception as e:
+                    logger.warning(
+                        f"Cannot check for bluetoothd restarts ({e!r}). "
+                        f"Will re-try in {int(BLUEZ_WATCH_INTERVAL)}s."
+                    )
+                try:
+                    await asyncio.wait_for(changed.wait(), BLUEZ_WATCH_INTERVAL)
+                except asyncio.TimeoutError:
+                    pass
+        finally:
+            if bus is not None:
+                bus.disconnect()
+
+    async def _check_bluez_owner(self, owner: str) -> None:
+        """If bluetoothd was replaced, let go of the old one and scan on the new one."""
+        previous, self._bluez_owner = self._bluez_owner, owner
+        if previous is None or owner == previous:
+            return
+        if previous:
+            logger.error(
+                "bluetoothd stopped or restarted: its scanner and connections are gone"
+            )
+            await self._drop_bluez_state()
+        if not owner:
+            # Don't re-arm: calling org.bluez would make D-Bus start a daemon that
+            # someone may have stopped on purpose. We will see it come back.
+            return
+        now = time.monotonic()
+        if now - self._bluez_recovered_at < SCAN_REARM_INTERVAL:
+            logger.warning(
+                f"bluetoothd keeps restarting; re-arming the BLE scanner in "
+                f"{int(SCAN_REARM_INTERVAL)}s"
+            )
+            self._schedule_scan_rearm()
+            return
+        self._bluez_recovered_at = now
+        logger.info("bluetoothd is back; re-arming BLE scanner")
+        while not await self._adapter_ready():
+            if time.monotonic() - now > ADAPTER_READY_TIMEOUT:
+                break  # let start_scanning report what is wrong, and re-arm slowly
+            await asyncio.sleep(1)
+        await self.start_scanning()
+
+    async def _adapter_ready(self) -> bool:
+        """Whether bluetoothd has registered and powered the adapter we scan on."""
+        if self._adapter:
+            return await self._adapter_powered() is True
+        try:
+            manager = await asyncio.wait_for(
+                get_global_bluez_manager(), timeout=ADAPTER_POWER_QUERY_TIMEOUT
+            )
+            manager.get_default_adapter()
+        except Exception:
+            return False
+        return True
+
+    async def _drop_bluez_state(self) -> None:
+        """Forget the scanner and connections that died with bluetoothd."""
+        dropped = []
+        for address, conn in list(self._connections.items()):
+            if address in self._connecting:
+                continue  # connect_device() reports the outcome itself
+            # Detach the client first, so bleak's own disconnect callback (if it comes)
+            # is ignored as stale and HA is told exactly once.
+            client, conn.client = conn.client, None
+            dropped.append((conn, client))
+            del self._connections[address]
+            if self._disconnect_callback:
+                self._disconnect_callback(address)
+
+        # bleak follows BlueZ through signals, and a crashed daemon sends none: its cache
+        # keeps saying "connected", so the next connect would skip BlueZ and report a
+        # success that isn't one. There is no public reset, but bleak rebuilds everything
+        # when it finds its shared bus closed, so close it.
+        try:
+            manager = await asyncio.wait_for(
+                get_global_bluez_manager(), timeout=ADAPTER_POWER_QUERY_TIMEOUT
+            )
+            manager._bus.disconnect()
+            await manager._bus.wait_for_disconnect()
+        except Exception as e:
+            logger.warning(f"Could not reset bleak's BlueZ state: {e}")
+
+        for conn, client in dropped:
+            if client is not None:
+                await conn._disconnect_client(client)
+
+        async with self._scan_lock:
+            self._cancel_advert_watchdog()
+            await self._teardown_scanner()
+            self._scanning = False
+            if self._scanner_state_callback:
+                self._scanner_state_callback(proto.SCANNER_STATE_FAILED)
 
     async def _passive_scan_available(self) -> bool:
         """Whether a passive scan may be attempted on this BlueZ stack.
@@ -684,6 +1065,9 @@ class BLEManager:
             return
 
         logger.info("Stopping BLE scanner")
+        # A deliberate stop (shutdown, or the mode switch in set_scan_mode) must not look
+        # like a silent radio to the watchdog.
+        self._cancel_advert_watchdog()
         if self._scanner_state_callback:
             self._scanner_state_callback(proto.SCANNER_STATE_STOPPING)
 
@@ -704,6 +1088,17 @@ class BLEManager:
 
     def _handle_disconnect(self, address: int) -> None:
         """Internal disconnect handler."""
+        if address in self._connecting:
+            # A failed attempt fires the disconnect callback mid-retry. Popping the
+            # connection here and telling HA "disconnected" would leave a later
+            # successful attempt untracked, so HA's disconnect finds nothing and
+            # BlueZ holds the link indefinitely. connect_device() reports the real
+            # outcome to HA instead.
+            logger.info(
+                "Disconnect during connect attempt for %s - left to the retry loop",
+                proto.int_to_mac(address),
+            )
+            return
         conn = self._connections.pop(address, None)
         if conn:
             # Schedule BlueZ cleanup in background
@@ -803,6 +1198,9 @@ class BLEManager:
             for attempt in range(1, CONNECT_MAX_RETRIES + 1):
                 try:
                     await conn.connect(ble_device)
+                    # Re-track it, in case anything dropped it from the table
+                    # during the retries.
+                    self._connections[address] = conn
                     # Success clears any backoff and the wedge latch.
                     self._connect_backoff.pop(address, None)
                     self._daemon_wedge_logged = False
@@ -839,6 +1237,10 @@ class BLEManager:
             # All retries exhausted — record the failure and arm the backoff.
             self._note_connect_failure(address, mac, last_error)
             self._connections.pop(address, None)
+            # Don't leave a half-made link behind in BlueZ (skipped when the
+            # daemon is wedged - bluetoothctl would hang).
+            if last_error is None or not _is_daemon_wedge_error(last_error):
+                await self._bluez_clear_state(mac)
             return False, 0, -1
         finally:
             self._connecting.discard(address)
@@ -875,6 +1277,10 @@ class BLEManager:
             await conn.disconnect()
             # Also clear BlueZ state to prevent InProgress on next connect
             await self._bluez_clear_state(conn.mac)
+        else:
+            # HA asked for a disconnect we have no record of - make sure BlueZ
+            # isn't still holding the link.
+            await self._bluez_clear_state(proto.int_to_mac(address))
 
     def get_connection(self, address: int) -> BLEConnection | None:
         """Get an active connection by address."""
@@ -885,9 +1291,13 @@ class BLEManager:
 
     async def cleanup(self) -> None:
         """Clean up all connections and stop scanning."""
+        if self._bluez_watch_task is not None:
+            self._bluez_watch_task.cancel()
+            self._bluez_watch_task = None
         if self._scan_rearm_task is not None:
             self._scan_rearm_task.cancel()
             self._scan_rearm_task = None
+        self._cancel_advert_watchdog()
         for conn in list(self._connections.values()):
             try:
                 await conn.disconnect()
