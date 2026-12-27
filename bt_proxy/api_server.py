@@ -51,7 +51,7 @@ class State(enum.IntEnum):
 
     HANDSHAKE = 0  # transport not yet selected
     CONNECTED = 1  # transport up, pre-authentication (plaintext mode)
-    AUTHENTICATED = 2  # Noise handshake done, or plaintext Connect completed
+    AUTHENTICATED = 2  # Noise handshake done, or plaintext Hello received
 
 
 class _PrefixReader:
@@ -293,8 +293,8 @@ class APIConnection:
             # otherwise hang until its own timeout ("the proxy appears dead"),
             # and silently dropping each message lets a peer flood the log with
             # no bound. Closing gives a definitive EOF and caps this to one line
-            # per connection. (The standard Home Assistant flow sends
-            # ConnectRequest first and never trips this.)
+            # per connection. (Every real client says hello first and never trips
+            # this.)
             logger.warning(
                 "Client %s sent message type %d before authentication "
                 "(state=%s); closing the connection",
@@ -322,6 +322,10 @@ class APIConnection:
             name=self.server.name,
         )
         self._send_message(proto.MSG_HELLO_RESPONSE, resp)
+        # There is no password, so a plaintext client is in once it has said hello, as
+        # on ESPHome 2026.1 and later: the Connect message is optional, and clients may
+        # skip it. In Noise mode the handshake has already authenticated the client.
+        self._state = State.AUTHENTICATED
 
     async def _handle_device_info(self, _data: bytes) -> None:
         feature_flags = (
@@ -357,9 +361,6 @@ class APIConnection:
         # No password required, so invalid_password = false
         resp = proto.encode_field_bool(1, False)
         self._send_message(proto.MSG_CONNECT_RESPONSE, resp)
-        # In plaintext mode, ConnectRequest completes authentication and opens
-        # the BLE/GATT handlers. In Noise mode the connection is already
-        # AUTHENTICATED; this transition is monotonic and harmless there.
         self._state = State.AUTHENTICATED
 
     async def _handle_ping(self, _data: bytes) -> None:

@@ -109,6 +109,25 @@ async def test_wrong_key_is_rejected_explicitly_and_promptly():
 
 
 # ---------------------------------------------------------------------------
+# Plaintext: a client may skip the login message.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("login", [True, False])
+async def test_plaintext_client_may_skip_login(login):
+    """``login=False`` is the client library's default, and ESPHome accepts it."""
+    server, port = await start_server()
+    client = APIClient("127.0.0.1", port, None)
+    try:
+        await asyncio.wait_for(client.connect(login=login), timeout=TIMEOUT)
+        await asyncio.wait_for(client.list_entities_services(), timeout=TIMEOUT)
+    finally:
+        await client.disconnect()
+        await server.stop()
+
+
+# ---------------------------------------------------------------------------
 # 3. Plaintext refused when a key is configured.
 # ---------------------------------------------------------------------------
 
