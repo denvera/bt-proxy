@@ -70,13 +70,14 @@ cover this:
   for minutes (many stop advertising while connected), and the watchdog would keep
   restarting a healthy scanner. With it off, restart the proxy after restarting
   `bluetoothd`, otherwise it stops receiving advertisements.
-- **Adapter power (with `--adapter`).** BlueZ accepts a passive-scan request against an unpowered adapter,
-  then fails to register the advertisement monitor (`Failed to Add Adv Patterns Monitor
-  with status 0x0a`, MGMT_STATUS_NOT_POWERED). That failure never reaches the client, and
-  bleak's `start()` returns normally. So after a successful start the proxy reads the
-  adapter's `Powered` property over D-Bus and reports `SCANNER_STATE_FAILED` instead of
-  `RUNNING` when it is false. The query is best-effort and time-bounded. If it cannot be
-  answered (no dbus-fast, no D-Bus, a timeout), the scanner is treated as working.
+- **Adapter power (with `--adapter`).** BlueZ accepts a passive-scan request against an
+  unpowered adapter, then fails to register the advertisement monitor. That failure never
+  reaches the client, and the attempt can leave BlueZ refusing every later passive scan
+  (`Failed to Add Adv Patterns Monitor with status 0x0a`, busy) even after the adapter is
+  powered on again. So the proxy reads the adapter's `Powered` property over D-Bus before
+  it starts a scan. If the adapter is off, it reports `SCANNER_STATE_FAILED`, does not
+  start, and checks again every minute. The query is best-effort and time-bounded. If it
+  cannot be answered (no dbus-fast, no D-Bus, a timeout), the scan starts as usual.
 
 ## How It Works
 

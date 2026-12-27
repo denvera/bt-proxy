@@ -573,6 +573,17 @@ class BLEManager:
         if self._scanner_state_callback:
             self._scanner_state_callback(proto.SCANNER_STATE_STARTING)
 
+        # Ask before starting, not after: see _adapter_powered.
+        if await self._adapter_powered() is False:
+            logger.error(
+                f"Not starting the BLE scanner: {self._adapter} is powered off. "
+                f"On the host check 'rfkill list' and power it on ('bluetoothctl "
+                f"power on' or 'sudo hciconfig {self._adapter} up'). Will re-try "
+                f"every {int(SCAN_REARM_INTERVAL)}s."
+            )
+            await self._fail_scanner_start()
+            return
+
         try:
             if use_passive:
                 try:
@@ -627,23 +638,6 @@ class BLEManager:
             await self._fail_scanner_start()
             return
 
-        # A start that returned cleanly is not proof of a working radio — see
-        # _adapter_powered. Refuse to report RUNNING for an unpowered one.
-        if await self._adapter_powered() is False:
-            adapter = self._adapter or "hci0"
-            logger.error(
-                f"BLE scanner start reported success but {adapter} is NOT "
-                f"POWERED, so it cannot receive anything — refusing to report "
-                f"this proxy as running. BlueZ accepts the request and then "
-                f"rejects the advertisement monitor with "
-                f"MGMT_STATUS_NOT_POWERED, which never reaches us. On the host "
-                f"check 'rfkill list' and power it on ('sudo hciconfig "
-                f"{adapter} up' or 'bluetoothctl power on'). Will re-try every "
-                f"{int(SCAN_REARM_INTERVAL)}s."
-            )
-            await self._fail_scanner_start()
-            return
-
         self._scanning = True
         # Give the fresh scanner a full silence budget before the watchdog may judge it.
         self._last_advert = time.monotonic()
@@ -666,15 +660,13 @@ class BLEManager:
     async def _adapter_powered(self) -> bool | None:
         """Is the controller actually powered? None when we cannot tell.
 
-        This exists because a scanner start is not proof of a working radio.
-        BlueZ accepts a passive-scan request against an unpowered adapter and
-        then refuses to register the advertisement monitor —
-        `Failed to Add Adv Patterns Monitor with status 0x0a`
-        (MGMT_STATUS_NOT_POWERED) — and that refusal never reaches the client.
-        bleak's start() returns cleanly, so without this check the proxy
-        reports RUNNING for a radio that can never deliver an advertisement,
-        and Home Assistant goes on routing connections to it. Unchecked, a dead
-        controller goes on looking healthy indefinitely.
+        BlueZ accepts a passive-scan request against an unpowered adapter and then
+        fails to register the advertisement monitor. That failure only reaches
+        bluetoothd's log: bleak's start() returns cleanly and the proxy would report
+        RUNNING for a radio that cannot receive. Worse, the attempt can leave BlueZ
+        refusing every later passive scan ("Failed to Add Adv Patterns Monitor with
+        status 0x0a", busy) even once the adapter is back on. So ask first, and don't
+        start a scanner on an adapter that is off.
 
         Best-effort by design: any failure to ask returns None, and a None
         never blocks a scanner that is otherwise working.

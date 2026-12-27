@@ -1,15 +1,15 @@
 """A scanner start that returns cleanly is not proof of a working radio.
 
-BlueZ accepts a passive-scan request against an unpowered adapter and then
-refuses to register the advertisement monitor — `Failed to Add Adv Patterns
-Monitor with status 0x0a` (MGMT_STATUS_NOT_POWERED). That refusal never reaches
-the client, so bleak's start() returns success and the proxy reports RUNNING
-for a controller that cannot receive anything. Unchecked, a dead radio goes on
-looking healthy to Home Assistant indefinitely; the only sign is the advert
-watchdog tripping repeatedly in the log.
+BlueZ accepts a passive-scan request against an unpowered adapter and then fails
+to register the advertisement monitor. That failure never reaches the client, so
+bleak's start() returns success and the proxy reports RUNNING for a controller
+that cannot receive anything. The attempt can also leave BlueZ refusing every
+later passive scan (`Failed to Add Adv Patterns Monitor with status 0x0a`, busy)
+once the adapter is back on. Unchecked, a dead radio goes on looking healthy to
+Home Assistant indefinitely.
 
-These tests pin both halves: refuse to report a dead radio as running, and
-never refuse a working one.
+These tests pin both halves: never start on, or report as running, an adapter
+that is off, and never refuse a working one.
 """
 
 from __future__ import annotations
@@ -87,6 +87,21 @@ async def test_unpowered_adapter_is_reported_failed_not_running(manager):
     )
     assert rec.states[-1] == proto.SCANNER_STATE_FAILED
     assert manager._scanning is False
+
+
+async def test_unpowered_adapter_is_never_asked_to_scan(manager, monkeypatch):
+    """Even a failed attempt can jam BlueZ's passive scanning, so don't make one."""
+    started = []
+
+    async def _start(self, passive):  # noqa: ANN001
+        started.append(passive)
+
+    monkeypatch.setattr(ble_manager.BLEManager, "_start_scanner_with_retry", _start)
+    wire(manager, powered=False)
+
+    await manager.start_scanning()
+
+    assert started == []
 
 
 async def test_powered_adapter_still_reports_running(manager):
