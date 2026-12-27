@@ -13,6 +13,14 @@ dependencies = [
     "bleak>=0.21.0",
     "dbus-fast>=1.83.0",
     "zeroconf>=0.80.0",
+    "noiseprotocol>=0.3.1",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "aioesphomeapi>=24.0",
 ]
 
 [project.scripts]
@@ -20,9 +28,6 @@ bt-proxy = "bt_proxy.__main__:main"
 
 [tool.setuptools.packages.find]
 include = ["bt_proxy*"]
-
-[project.optional-dependencies]
-test = ["pytest>=8.0", "pytest-asyncio>=0.24"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
