@@ -145,12 +145,12 @@ async def test_mdns_advertises_noise_when_key_configured(monkeypatch):
 async def test_mdns_keeps_empty_api_encryption_without_key(monkeypatch):
     """Backwards compatibility: the TXT record is byte-for-byte what v1.0.2 sent.
 
-    v1.0.2 hardcoded ``"api_encryption": ""``; zeroconf encodes that empty
-    string as a valueless TXT key (``None``). Assert that exact encoding, so a
-    regression to a non-empty value would be caught.
+    v1.0.2 hardcoded ``"api_encryption": ""``. Depending on its version, zeroconf
+    reads that back as ``None`` or as an empty string; a non-empty value would be
+    a regression.
     """
     properties = await _mdns_properties(monkeypatch, encrypted=False)
-    assert _txt(properties, "api_encryption") is None
+    assert not _txt(properties, "api_encryption")
 
 
 def test_key_material_never_logged(caplog):
