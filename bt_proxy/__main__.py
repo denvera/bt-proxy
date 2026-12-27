@@ -242,7 +242,8 @@ async def async_main(args: argparse.Namespace) -> None:
         args.name, args.port, bt_mac, args.bind_address
     )
 
-    # Start BLE scanning
+    # Start BLE scanning, and keep it going when bluetoothd restarts
+    ble_manager.start_bluez_watch()
     await ble_manager.start_scanning()
 
     # Start API server

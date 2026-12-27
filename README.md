@@ -56,9 +56,14 @@ uv run python -m bt_proxy --name living-room-proxy --friendly-name "Living Room 
 A scanner start that BlueZ accepts does not prove the radio is receiving. The proxy can
 report `RUNNING` while it gets no advertisements, for example when a controller accepts
 the start and then delivers nothing, or when `bluetoothd` restarts underneath a running
-scanner. Home Assistant then keeps counting the proxy as a Bluetooth source. Two checks
+scanner. Home Assistant then keeps counting the proxy as a Bluetooth source. Three checks
 cover this:
 
+- **`bluetoothd` restarts (always on).** The proxy watches on D-Bus which process owns
+  `org.bluez`. When that changes, after a crash or a `systemctl restart bluetooth`, it tells
+  Home Assistant that the scanner and any connections are gone, waits for the adapter and
+  starts a new scanner. If that fails, or `bluetoothd` keeps restarting, it tries about
+  once a minute. While `bluetoothd` is stopped the scanner waits for it to come back.
 - **Advertisement watchdog (optional, off by default).** Turn it on with
   `--advert-timeout SECONDS`, for example `--advert-timeout 300`. If no advertisement
   arrives for that long while the scanner should be running, the proxy reports
@@ -68,8 +73,7 @@ cover this:
   It suits places with steady BLE traffic, where silence means something is wrong. Leave
   it off, or set a long timeout, where only a few devices are in range: they may go quiet
   for minutes (many stop advertising while connected), and the watchdog would keep
-  restarting a healthy scanner. With it off, restart the proxy after restarting
-  `bluetoothd`, otherwise it stops receiving advertisements.
+  restarting a healthy scanner.
 - **Adapter power (with `--adapter`).** BlueZ accepts a passive-scan request against an
   unpowered adapter, then fails to register the advertisement monitor. That failure never
   reaches the client, and the attempt can leave BlueZ refusing every later passive scan
