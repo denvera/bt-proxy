@@ -164,6 +164,24 @@ def _is_daemon_wedge_error(error: Exception | None) -> bool:
     return "phantom" in err or "NoReply" in err or "Not connected" in err
 
 
+def _mtu_from_bluez(client: BleakClient) -> int | None:
+    """The MTU, for devices where bleak shouldn't ask. None where it may.
+
+    Without a write-without-response characteristic, bleak turns on notifications
+    just to learn the MTU. A device that wants to be paired first may hang up on that:
+    then it could never be paired, and BlueZ can be left thinking notifications are
+    still in use. BlueZ 5.62 and later reports the MTU anyway; before that, settle for
+    the default.
+    """
+    services = getattr(client, "services", None)
+    chars = list(services.characteristics.values()) if services else []
+    if not chars or any("write-without-response" in c.properties for c in chars):
+        return None
+    # Older versions of bleak keep just the properties here, newer ones (path, properties)
+    props = [c.obj[1] if isinstance(c.obj, tuple) else c.obj for c in chars]
+    return max((p["MTU"] for p in props if "MTU" in p), default=DEFAULT_MTU)
+
+
 class BLEConnection:
     """Manages a single active BLE GATT connection."""
 
@@ -252,6 +270,11 @@ class BLEConnection:
     async def _acquire_mtu(self) -> None:
         """Ask Bleak/BlueZ to negotiate and cache the ATT MTU."""
         if not self.client:
+            return
+
+        mtu = _mtu_from_bluez(self.client)
+        if mtu is not None:
+            self._mtu_size = mtu
             return
 
         backend = getattr(self.client, "_backend", self.client)
