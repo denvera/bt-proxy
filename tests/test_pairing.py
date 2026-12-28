@@ -156,3 +156,40 @@ async def test_pair_and_unpair_need_a_connection(client):
     unpairing = await client.bluetooth_device_unpair(ADDRESS)
     assert (pairing.paired, pairing.error) == (False, GATT_NOT_CONNECTED)
     assert (unpairing.success, unpairing.error) == (False, GATT_NOT_CONNECTED)
+
+
+@pytest.mark.parametrize(
+    "info, paired",
+    [
+        ("Device C0:D6:3C:48:9B:11 (random)\n\tPaired: yes\n", True),
+        ("Device C0:D6:3C:48:9B:11 (random)\n\tPaired: no\n", False),
+        ("Device C0:D6:3C:48:9B:11 not available\n", False),
+        ("", True),  # bluetoothd didn't answer: don't risk the pairing
+    ],
+)
+async def test_recovery_never_removes_a_paired_device(
+    manager, fake_bleak, monkeypatch, info, paired
+):
+    """Removing a device from BlueZ, the cure for "InProgress", deletes its pairing."""
+    removed = []
+
+    async def bluetoothctl(*args, **kwargs):
+        return await real_exec("printf", "%s", info, **kwargs)
+
+    async def remove(self, mac):
+        removed.append(mac)
+
+    async def connect(self):
+        fake_bleak.attempts += 1
+        if fake_bleak.attempts == 1:
+            raise BleakError("org.bluez.Error.InProgress")
+        self._connected = True
+
+    real_exec = asyncio.create_subprocess_exec
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", bluetoothctl)
+    monkeypatch.setattr(ble_manager.BLEManager, "_bluez_remove_device", remove)
+    monkeypatch.setattr(ble_manager, "CONNECT_RETRY_DELAY", 0)
+    monkeypatch.setattr(fake_bleak, "connect", connect)
+
+    assert (await manager.connect_device(ADDRESS))[0]
+    assert bool(removed) is not paired

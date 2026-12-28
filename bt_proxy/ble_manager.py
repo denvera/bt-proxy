@@ -1365,9 +1365,13 @@ class BLEManager:
                     if "InProgress" in err_str:
                         # BlueZ still has stale state for this device — clear it
                         # and let the always-on scanner re-populate the cache.
-                        await self._bluez_remove_device(mac)
-                        self._device_cache.pop(mac.upper(), None)
-                        ble_device = None
+                        # Removing a paired device would delete its pairing too.
+                        if await self._bluez_is_paired(mac):
+                            await self._bluez_clear_state(mac)
+                        else:
+                            await self._bluez_remove_device(mac)
+                            self._device_cache.pop(mac.upper(), None)
+                            ble_device = None
                     await asyncio.sleep(CONNECT_RETRY_DELAY)
                     # The scanner stays running, so re-check the cache in case it
                     # (re)discovered the device while we waited.
@@ -1396,6 +1400,19 @@ class BLEManager:
             await asyncio.wait_for(proc.wait(), timeout=5.0)
         except Exception:
             pass
+
+    async def _bluez_is_paired(self, mac: str) -> bool:
+        """Whether BlueZ holds a pairing for a device; also True when it can't say."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "bluetoothctl", "info", mac,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+        except Exception:
+            return True
+        return b"Paired: no" not in out and b"not available" not in out
 
     async def _bluez_remove_device(self, mac: str) -> None:
         """Remove a device from BlueZ to completely reset its state."""
