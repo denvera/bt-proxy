@@ -9,7 +9,7 @@
 # minutes. No Docker, no uv.
 #
 # Usage (on the Pi, after SSHing in):
-#   git clone https://github.com/denvera/bt-proxy /opt/bt-proxy
+#   sudo git clone https://github.com/denvera/bt-proxy /opt/bt-proxy
 #   sudo /opt/bt-proxy/deploy/install.sh
 #
 # Optional Noise encryption: pass a base64 32-byte key and it is written to

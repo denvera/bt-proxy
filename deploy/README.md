@@ -24,7 +24,7 @@ Use [Raspberry Pi Imager](https://www.raspberrypi.com/software/):
 ssh <you>@bt-proxy.local
 
 sudo apt-get update && sudo apt-get install -y git
-git clone https://github.com/denvera/bt-proxy.git /opt/bt-proxy
+sudo git clone https://github.com/denvera/bt-proxy.git /opt/bt-proxy
 sudo /opt/bt-proxy/deploy/install.sh
 ```
 
