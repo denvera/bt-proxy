@@ -248,6 +248,7 @@ class BLEConnection:
         self._connecting_client = self.client
         try:
             await self.client.connect()
+            await self._wait_for_services()
             await self._acquire_mtu()
             # A genuine connection is actually connected once connect() returns.
             # If BlueZ reports success but the link isn't really up (a phantom
@@ -266,6 +267,29 @@ class BLEConnection:
         finally:
             self._connecting_client = None
         logger.info("Connected to %s (MTU=%d)", self.mac, self.mtu_size)
+
+    async def _wait_for_services(self) -> None:
+        """Look again if a device seems to have no services.
+
+        BlueZ can announce that it has resolved the services just before it adds them,
+        and bleak, which looks only once, then finds none.
+        """
+        backend = getattr(self.client, "_backend", self.client)
+        # Its name depends on the version of bleak
+        fetch = getattr(backend, "_get_services", None) or getattr(
+            backend, "get_services", None
+        )
+        if fetch is None or backend.services.characteristics:
+            return
+        seen = 0
+        for _ in range(10):
+            await asyncio.sleep(0.1)
+            backend.services = None  # or bleak returns the same empty list
+            found = len((await fetch()).characteristics)
+            if found and found == seen:  # nothing more has arrived
+                logger.debug(f"Services of {self.mac} arrived late")
+                return
+            seen = found
 
     async def _acquire_mtu(self) -> None:
         """Ask Bleak/BlueZ to negotiate and cache the ATT MTU."""
