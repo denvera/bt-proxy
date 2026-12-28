@@ -372,6 +372,7 @@ class APIConnection:
             proto.FEATURE_PASSIVE_SCAN
             | proto.FEATURE_ACTIVE_CONNECTIONS
             | proto.FEATURE_REMOTE_CACHING
+            | proto.FEATURE_PAIRING
             | proto.FEATURE_RAW_ADVERTISEMENTS
             | proto.FEATURE_STATE_AND_MODE
         )
@@ -477,17 +478,50 @@ class APIConnection:
                 self._send_connections_free()
 
         elif request_type == proto.BLE_REQUEST_PAIR:
-            # Pairing not directly supported through bleak
+            error = 0
+            conn = ble.get_connection(address)
+            if conn is None:
+                error = GATT_NOT_CONNECTED
+            else:
+                try:
+                    await conn.pair()
+                    logger.info(f"Paired with {conn.mac}")
+                except Exception as e:
+                    error = _gatt_error_code(conn, e)
+                    logger.warning(
+                        f"Could not pair with {conn.mac}: {e!r}. Devices that need a "
+                        "PIN can't be paired through the proxy"
+                    )
             resp = proto.encode_ble_device_pairing_response(
-                address, False, -1
+                address, error == 0, error
             )
             self._send_message(proto.MSG_BLE_DEVICE_PAIRING_RESPONSE, resp)
+            if error and conn is not None and ble.get_connection(address) is conn:
+                # After a failed pairing BlueZ keeps the connection but it no longer
+                # works, and requests on it would hang. Reply first, as for unpairing.
+                await ble.disconnect_device(address)
+                self.server._on_disconnect(address)
 
         elif request_type == proto.BLE_REQUEST_UNPAIR:
+            error = 0
+            conn = ble.get_connection(address)
+            if conn is None:
+                error = GATT_NOT_CONNECTED
+            else:
+                try:
+                    await ble.unpair_device(address)
+                    logger.info(f"Unpaired from {conn.mac}")
+                except Exception as e:
+                    error = GATT_ERROR
+                    logger.warning(f"Could not unpair from {conn.mac}: {e!r}")
             resp = proto.encode_ble_device_unpairing_response(
-                address, False, -1
+                address, error == 0, error
             )
             self._send_message(proto.MSG_BLE_DEVICE_UNPAIRING_RESPONSE, resp)
+            if conn is not None:
+                # Unpairing ended the connection. Say so only after the reply: a
+                # disconnect that comes first makes the client report a failure.
+                self.server._on_disconnect(address)
 
         elif request_type == proto.BLE_REQUEST_CLEAR_CACHE:
             resp = proto.encode_ble_device_clear_cache_response(

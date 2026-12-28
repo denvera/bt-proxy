@@ -34,6 +34,8 @@ class FakeBleakClient:
     connect_delay: float = 0.0
     #: every instance created, in order, for assertions
     instances: list["FakeBleakClient"] = []
+    #: raised by pair(), when set
+    pair_error: Exception | None = None
     #: how many connect() calls have been made across all instances
     attempts: int = 0
     #: when set, a connect that is about to succeed blocks here first. Lets a
@@ -52,6 +54,7 @@ class FakeBleakClient:
         self._connected = False
         self._disconnected_callback = disconnected_callback
         self.disconnect_calls = 0
+        self.paired = False
         # bt_proxy reads the MTU off the backend; there is no _acquire_mtu here,
         # so the best-effort branch is skipped and this value is taken as-is.
         self._mtu_size = 23
@@ -61,6 +64,7 @@ class FakeBleakClient:
     def reset(cls) -> None:
         cls.fail_first = 0
         cls.connect_delay = 0.0
+        cls.pair_error = None
         cls.instances = []
         cls.attempts = 0
         cls.gate = None
@@ -98,6 +102,18 @@ class FakeBleakClient:
         was_connected = self._connected
         self._connected = False
         if was_connected and self._disconnected_callback:
+            self._disconnected_callback(self)
+
+
+    async def pair(self) -> None:
+        if self.pair_error is not None:
+            raise self.pair_error
+        self.paired = True
+
+    async def unpair(self) -> None:
+        """Removing a device from BlueZ drops its link, like a remote disconnect."""
+        self.paired = self._connected = False
+        if self._disconnected_callback:
             self._disconnected_callback(self)
 
 

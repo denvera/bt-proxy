@@ -10,6 +10,7 @@ WARNING: This project was coded largely with the assistance of an LLM. It works 
 
 - **BLE scanning** — passive and active scan modes, raw advertisement forwarding
 - **Active connections** — GATT connect/disconnect, service discovery, read/write characteristics and descriptors, notifications
+- **Pairing** — with devices that don't need a PIN, like ESPHome's own proxy
 - **mDNS discovery** — automatically advertised so Home Assistant finds it
 - **ESPHome Native API** — wire-compatible with `aioesphomeapi` / Home Assistant ESPHome integration
 

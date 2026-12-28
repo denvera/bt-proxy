@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
-from typing import Any, Callable
+from typing import Any, AsyncIterator, Callable
 
 from bleak import BleakClient, BleakScanner
 from bleak.assigned_numbers import AdvertisementDataType
@@ -35,7 +36,7 @@ except ImportError:  # pragma: no cover - older bleak layout
 try:  # bleak's own dependency on Linux; absent elsewhere, and then we simply
     # cannot answer "is the adapter powered?" and never pretend to.
     from bleak.backends.bluezdbus.manager import get_global_bluez_manager
-    from dbus_fast import BusType, Message, MessageType
+    from dbus_fast import BusType, Message, MessageType, Variant
     from dbus_fast.aio import MessageBus
 except ImportError:  # pragma: no cover - non-BlueZ platforms
     MessageBus = None  # type: ignore[assignment,misc]
@@ -52,6 +53,9 @@ MTU_ACQUIRE_TIMEOUT = 10.0
 CONNECT_TIMEOUT = 30.0
 CONNECT_RETRY_DELAY = 2.0
 CONNECT_MAX_RETRIES = 3
+
+# How long pairing may take; the ESPHome client gives up after 30 s
+PAIR_TIMEOUT = 25.0
 
 # How long to wait on D-Bus when asking BlueZ whether the adapter is powered.
 # Short: the answer is only used to refuse a false "running", and a wedged
@@ -162,6 +166,68 @@ def _is_daemon_wedge_error(error: Exception | None) -> bool:
         return False
     err = str(error)
     return "phantom" in err or "NoReply" in err or "Not connected" in err
+
+
+@contextlib.asynccontextmanager
+async def _ready_to_pair(client: BleakClient) -> AsyncIterator[None]:
+    """Set BlueZ up for pairing without a PIN while this lasts.
+
+    BlueZ won't pair without an agent to approve it, and nothing provides one on a
+    machine without a desktop. An agent registered on the D-Bus connection that asks
+    for the pairing (bleak's) is used for that alone, and goes away with it. The
+    adapter also has to be "pairable", or BlueZ doesn't keep the pairing.
+    """
+    backend = getattr(client, "_backend", client)
+    client_bus = getattr(backend, "_bus", None)
+    if MessageBus is None or client_bus is None:
+        yield
+        return
+
+    async def call(
+        bus: MessageBus, path: str, member: str, signature: str, *body: Any
+    ) -> Message:
+        interface, _, member = member.rpartition(".")
+        return await bus.call(
+            Message(
+                destination="org.bluez",
+                path=path,
+                interface=interface,
+                member=member,
+                signature=signature,
+                body=list(body),
+            )
+        )
+
+    # Fails if an earlier attempt on this connection did it already, which is fine.
+    await call(
+        client_bus,
+        "/org/bluez",
+        "org.bluez.AgentManager1.RegisterAgent",
+        "os",
+        "/bt_proxy/agent",
+        "NoInputNoOutput",
+    )
+    adapter = backend._device_path.rpartition("/")[0]
+    pairable = ("org.bluez.Adapter1", "Pairable")
+    properties = "org.freedesktop.DBus.Properties"
+    # Not on bleak's connection, which it closes if the device drops out meanwhile.
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        reply = await call(bus, adapter, f"{properties}.Get", "ss", *pairable)
+        turn_on = (
+            reply.message_type is MessageType.METHOD_RETURN and not reply.body[0].value
+        )
+        if turn_on:
+            value = Variant("b", True)
+            await call(bus, adapter, f"{properties}.Set", "ssv", *pairable, value)
+        try:
+            yield
+        finally:
+            if turn_on:
+                value = Variant("b", False)
+                await call(bus, adapter, f"{properties}.Set", "ssv", *pairable, value)
+    finally:
+        bus.disconnect()
 
 
 def _mtu_from_bluez(client: BleakClient) -> int | None:
@@ -336,6 +402,33 @@ class BLEConnection:
             await client.disconnect()
         except Exception:
             logger.warning("Client cleanup failed for %s", self.mac, exc_info=True)
+
+    async def pair(self) -> None:
+        """Pair with the device, unless it already is.
+
+        Nobody is here to enter a PIN, so this only works for devices that don't need
+        one. BlueZ remembers the pairing itself, also across restarts.
+        """
+        client = self.client
+        if not client:
+            raise RuntimeError("Not connected")
+        async with _ready_to_pair(client):
+            paired = await asyncio.wait_for(client.pair(), timeout=PAIR_TIMEOUT)
+        if paired is False:  # how older versions of bleak report a failure
+            raise BleakError("pairing failed")
+
+    async def unpair(self) -> None:
+        """Forget the pairing, which also ends the connection."""
+        # Taking the client first keeps its disconnect callback quiet: the caller
+        # reports the disconnect once the client has its answer.
+        client, self.client = self.client, None
+        if not client:
+            raise RuntimeError("Not connected")
+        self._notify_handles.clear()
+        try:
+            await client.unpair()
+        finally:
+            await self._disconnect_client(client)
 
     async def get_services(self) -> list[bytes]:
         """Discover GATT services and return encoded service messages."""
@@ -1328,6 +1421,15 @@ class BLEManager:
             # HA asked for a disconnect we have no record of - make sure BlueZ
             # isn't still holding the link.
             await self._bluez_clear_state(proto.int_to_mac(address))
+
+    async def unpair_device(self, address: int) -> None:
+        """Forget a connected device's pairing. The connection ends either way."""
+        conn = self._connections.pop(address)
+        try:
+            await conn.unpair()
+        finally:
+            # BlueZ forgets the device too, so it has to be discovered again.
+            self._device_cache.pop(conn.mac.upper(), None)
 
     def get_connection(self, address: int) -> BLEConnection | None:
         """Get an active connection by address."""
